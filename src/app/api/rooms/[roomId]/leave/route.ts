@@ -11,8 +11,9 @@ import { readJsonBody } from "@/lib/api-body";
 // before writing anyone out. A bare memberId (a server-issued handle a
 // relay observer or invite-code holder could have learned) is no longer
 // enough to rotate the room out from under everyone. The room epoch is
-// bumped so every remaining member rotates the room key (re-deriving
-// from their in-memory password). The leaver keeps no key material.
+// bumped so every remaining member re-seals the room under a fresh
+// random key (delivered pairwise over ECDH; see room-protocol.ts). The
+// leaver keeps no key that opens what comes next.
 const leaveLimiter = new IpRateLimiter({ limit: 20, windowMs: 60_000 });
 
 export async function POST(

@@ -52,14 +52,28 @@ function imageMessage(): MessageView {
   };
 }
 
-function render(message: MessageView): string {
+function render(message: MessageView, onRetry?: () => void): string {
   return renderToStaticMarkup(
     createElement(MessageBubble, {
       message,
       position: POSITION,
       onOpenFile: () => {},
+      onRetry,
     }),
   );
+}
+
+function failedMessage(): MessageView {
+  return {
+    id: "m-failed",
+    kind: "text",
+    senderId: "m-self",
+    senderAlias: "Me",
+    self: true,
+    status: "failed",
+    ts: Date.now(),
+    text: "this one never arrived",
+  };
 }
 
 describe("the file card", () => {
@@ -119,5 +133,27 @@ describe("the countdown", () => {
     };
     const html = render(message);
     expect(html).not.toContain("before this message burns");
+  });
+});
+
+describe("a letter that did not leave", () => {
+  it("says so, and offers to try again", () => {
+    const html = render(failedMessage(), () => {});
+    expect(html).toContain("Not sent");
+    expect(html).toContain("Try again");
+    // It is a real button, so the keyboard reaches it.
+    expect(html).toContain("<button");
+  });
+
+  it("says so without the offer when there is nothing to send again", () => {
+    // (A file whose bytes are gone: the store has no way to resend it.)
+    const html = render(failedMessage());
+    expect(html).toContain("Not sent");
+    expect(html).not.toContain("Try again");
+  });
+
+  it("is not said to be still on its way", () => {
+    const html = render(failedMessage(), () => {});
+    expect(html).not.toContain("Sending");
   });
 });

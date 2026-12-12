@@ -1,7 +1,12 @@
-# CipherChat releases. Gate property, same rule as CI: the security
-# property suite runs BEFORE the release is created. A red suite
-# means no release. Tags containing a hyphen (rc, beta) are marked
-# prerelease automatically.
+# CipherChat releases. Gate property, same rule as CI: lint, types and
+# the security property suite run BEFORE anything is built or published.
+# A red gate means no release. Tags containing a hyphen (rc, beta) are
+# marked prerelease automatically.
+#
+# What comes out of a tag (vX.Y.Z):
+#   - four images on GHCR, each tagged with the version (and :latest):
+#     web, web-migrate, relay, caddy (Caddy plus the rate_limit module)
+#   - a deploy bundle ZIP whose compose file is pinned to that version
 
 name: release
 
@@ -12,22 +17,44 @@ on:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
       packages: write  # needed to push to GHCR
     steps:
       - uses: actions/checkout@v4
 
+      # Pinned, as in CI: the release is built with the bun the
+      # lockfile was written against.
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.4.5
 
       - name: Install
         run: bun install --frozen-lockfile
 
-      # Gate: a red suite means no release.
+      # Same reason as CI: root tsc typechecks the relay too, and the
+      # property suite runs it.
+      - name: Relay dependencies
+        run: bun install --frozen-lockfile
+        working-directory: mini-services/relay-service
+
+      # The route tests run against a real database through the client.
+      - name: Prisma client
+        run: bunx prisma generate
+
+      # ---- The gate. Same steps, same order, as CI's verify job. ----
+      - name: Lint
+        run: bun run lint
+
+      - name: Types
+        run: bunx tsc --noEmit
+
       - name: Property suite
         run: bun run test
+
+      - name: Extract version from tag
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_ENV
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -38,9 +65,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract version from tag
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_ENV
 
       - name: Build and push web image
         uses: docker/build-push-action@v5
@@ -76,25 +100,42 @@ jobs:
             ghcr.io/izumitempest/cipherchat-relay:latest
           platforms: linux/amd64
 
+      # The bundle's edge. The stock caddy:2 image cannot load the
+      # Caddyfile (it has no rate_limit directive), so the bundle has to
+      # ship this one.
+      - name: Build and push caddy image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: deploy/Dockerfile.caddy
+          push: true
+          tags: |
+            ghcr.io/izumitempest/cipherchat-caddy:${{ env.VERSION }}
+            ghcr.io/izumitempest/cipherchat-caddy:latest
+          platforms: linux/amd64
+
       - name: Create deploy bundle ZIP
         run: |
-          cd deploy/bundle
-          zip -r cipherchat-deploy-${{ env.VERSION }}.zip .
-          mv cipherchat-deploy-${{ env.VERSION }}.zip ../..
-          cd ../..
+          # The bundle names this release. Every __VERSION__ in it is
+          # replaced, so nothing in the zip follows :latest.
+          #
+          # The Caddyfile and backup.sh are copied in from deploy/ at
+          # the last moment, so the bundle cannot carry a stale copy of
+          # either (the caddy image was built from the same Caddyfile).
+          cp deploy/backup.sh deploy/bundle/backup.sh
+          cp deploy/Caddyfile deploy/bundle/Caddyfile
+          sed -i "s/__VERSION__/${VERSION}/g" \
+            deploy/bundle/docker-compose.yml \
+            deploy/bundle/.env.example \
+            deploy/bundle/README.md
+          (cd deploy/bundle && zip -r "cipherchat-deploy-${VERSION}.zip" .)
+          mv "deploy/bundle/cipherchat-deploy-${VERSION}.zip" .
 
-      - name: Create release
+      - name: Create release with the bundle attached
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           ARGS=(--title "CipherChat ${TAG}" --notes-file RELEASE_NOTES.md)
           if [[ "$TAG" == *-* ]]; then ARGS+=(--prerelease); fi
-          gh release create "$TAG" "${ARGS[@]}"
-
-      - name: Upload deploy bundle
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          gh release upload "$TAG" "cipherchat-deploy-${VERSION}.zip"
+          gh release create "$TAG" "cipherchat-deploy-${VERSION}.zip" "${ARGS[@]}"

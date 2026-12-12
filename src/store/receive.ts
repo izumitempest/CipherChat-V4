@@ -11,7 +11,6 @@
 
 import { verifyCanonical, canonicalFor, decryptJson } from "@/lib/crypto";
 import { notifyIncoming } from "@/lib/notifications";
-import { getRelay } from "@/lib/relay";
 import { getCipher, type OpenResult } from "@/lib/room-protocol";
 import { getSession } from "@/lib/session";
 import type { WireFrame } from "@/lib/protocol";
@@ -29,7 +28,8 @@ import {
   onMessageBurn,
   patchView,
 } from "@/store/messages";
-import { roomNameOf, setResealing, touchCard } from "@/store/desk";
+import { keyArrived } from "@/store/registry";
+import { roomNameOf, touchCard } from "@/store/desk";
 import { cancelBurnTimer, clearTyping, pruneTypingLater, scheduleBurn } from "@/store/timers";
 import type { StoreGet, StoreSet } from "@/store/types";
 
@@ -49,18 +49,6 @@ export async function receiveFrame(
 
   const result = await cipher.open(frame);
   await handleOpenResult(set, get, roomId, frame, result);
-
-  // A frame we could not yet decrypt may mean we are a joiner (or a
-  // reconnecter) waiting for key delivery; ask for it, quietly.
-  if (result.type === "pending" && cipher.kv === 1) {
-    const now = Date.now();
-    const last = keyReqLastEmit.get(roomId) ?? 0;
-    if (now - last > KEYREQ_THROTTLE_MS) {
-      keyReqLastEmit.set(roomId, now);
-      getRelay().emit("key:request", { roomId, from: session.memberId });
-      setResealing(set, roomId, true);
-    }
-  }
 }
 
 async function handleOpenResult(
@@ -137,6 +125,13 @@ async function handleOpenResult(
     }
 
     case "spent": {
+      // The cipher checked the signature (a member of the room sent
+      // it); the letter still has to be one that opens once. A spent
+      // notice for any other letter is nothing to act on.
+      const target = (get().messages[roomId] ?? []).find(
+        (m) => m.id === result.messageId,
+      );
+      if (!target?.viewOnce) return;
       patchView(set, roomId, result.messageId, { spent: true });
       return;
     }
@@ -226,7 +221,7 @@ async function handleOpenResult(
 
     case "offer-installed": {
       session.kv = cipher.kv;
-      setResealing(set, roomId, false);
+      keyArrived(set, roomId);
       if (result.rotation) {
         addSystemLine(set, roomId, "The room re-sealed for those who remain.");
       }
@@ -239,6 +234,10 @@ async function handleOpenResult(
     }
 
     case "pending":
+      // A frame under a key this session does not hold. Whoever sent
+      // it is in the room, so ask them for it; the registry slice
+      // throttles the asking and keeps the composer closed meanwhile.
+      get().requestCurrentKey(roomId, true);
       return;
 
     case "reject": {
@@ -250,12 +249,38 @@ async function handleOpenResult(
           `A message claiming to be from ${sender?.alias ?? "an unknown member"} was rejected - signature invalid.`,
         );
         touchCard(set, roomId, !inRoom);
+      } else if (
+        result.reason === "registry" ||
+        result.reason === "decrypt" ||
+        result.reason === "offer"
+      ) {
+        // The sender is not who the roster last said (a member we have
+        // not met, or one who refreshed and registered a new ECDH
+        // key): read the roster again, no more often than this.
+        rereadRoster(set, get, roomId);
       }
-      // Other rejections (replay, registry, kv, shape) are silent;
-      // they are the protocol defending itself, not user-actionable.
+      // Other rejections (replay, kv, shape) are silent; they are
+      // the protocol defending itself, not user-actionable.
       return;
     }
   }
+}
+
+/* ------------ roster re-reads, throttled ------------ */
+
+const ROSTER_REREAD_MS = 5_000;
+const rosterRereadAt = new Map<string, number>();
+
+function rereadRoster(set: StoreSet, get: StoreGet, roomId: string): void {
+  const now = Date.now();
+  if (now - (rosterRereadAt.get(roomId) ?? 0) < ROSTER_REREAD_MS) return;
+  rosterRereadAt.set(roomId, now);
+  void get().refreshMembers(roomId);
+}
+
+/** A room is gone: it never gets another re-read. */
+export function forgetReceiveRoom(roomId: string): void {
+  rosterRereadAt.delete(roomId);
 }
 
 /* ------------ legacy envelope id dedup (v1 rooms only) ------------ */
@@ -357,7 +382,3 @@ export async function receiveLegacyEnvelope(
     scheduleBurn(roomId, view.id, view.expiresAt, (r, m) => onMessageBurn(set, r, m));
   }
 }
-
-/* ------------ join-key requests (self-healing delivery) ------------ */
-const KEYREQ_THROTTLE_MS = 5000;
-const keyReqLastEmit = new Map<string, number>();

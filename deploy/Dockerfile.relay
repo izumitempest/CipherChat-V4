@@ -2,20 +2,33 @@
 # token-guarded presence snapshot on :3004).
 #
 # Build context is the REPOSITORY ROOT (see docker-compose.yml) because
-# the relay imports src/lib/rate-limit.ts.
+# the relay imports the pure modules under src/lib/.
 #
 #   docker build -f deploy/Dockerfile.relay -t cipherchat-relay .
 
 FROM oven/bun:1 AS runtime
 WORKDIR /app
 
-# Install first (layer cache), then the two source files.
+# Install first (layer cache), then the sources.
 COPY mini-services/relay-service/package.json mini-services/relay-service/bun.lock ./mini-services/relay-service/
 RUN cd mini-services/relay-service && bun install --frozen-lockfile
 
+# The whole of src/lib, not a hand-kept list of files. The list went
+# stale once: the relay began importing socket-token.ts and the copy
+# list did not, so every image from that commit crash-looped on
+# "Cannot find module" at start.
 COPY mini-services/relay-service/index.ts ./mini-services/relay-service/index.ts
-COPY src/lib/rate-limit.ts ./src/lib/rate-limit.ts
-COPY src/lib/relay-binding.ts ./src/lib/relay-binding.ts
+COPY src/lib ./src/lib
+
+# Every import has to resolve at BUILD time. Bundling walks the whole
+# import graph, so a module the image is missing fails here, in the
+# build, instead of in the loop of a restarting container.
+RUN bun build mini-services/relay-service/index.ts --target=bun --outdir /tmp/relay-build-check \
+    && rm -rf /tmp/relay-build-check
+
+# The relay keeps no state and writes nothing to disk: it has no reason
+# to run as root.
+USER bun
 
 ENV NODE_ENV=production
 EXPOSE 3003 3004
@@ -29,4 +42,3 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
   CMD bun -e "fetch('http://127.0.0.1:3003/?EIO=4&transport=polling').then(r=>r.text().then(t=>process.exit(r.status===200&&t.startsWith('0{')?0:1))).catch(()=>process.exit(1))" || exit 1
 
 CMD ["bun", "mini-services/relay-service/index.ts"]
-

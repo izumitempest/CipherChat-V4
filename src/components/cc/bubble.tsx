@@ -353,6 +353,7 @@ export function MessageBubble({
   position,
   onOpenFile,
   onBurn,
+  onRetry,
   onReply,
   onJumpToMessage,
 }: {
@@ -360,12 +361,17 @@ export function MessageBubble({
   position: BubblePosition;
   onOpenFile: (message: MessageView) => void;
   onBurn?: () => void;
+  /** A letter of ours the relay never took: say so, and offer the
+   *  way to send it again. */
+  onRetry?: () => void;
   onReply?: () => void;
   onJumpToMessage?: (id: string) => void;
 }) {
   const self = message.self;
   const burning = message.status === "burning";
-  const reactable = message.kind !== "system" && message.status !== "sending" && !burning;
+  const failed = message.status === "failed";
+  const reactable =
+    message.kind !== "system" && message.status !== "sending" && !burning && !failed;
   const roomId = useApp((s) => s.activeRoomId);
   const reactToMessage = useApp((s) => s.reactToMessage);
   const meId = roomId ? getSession(roomId)?.memberId : undefined;
@@ -430,8 +436,7 @@ export function MessageBubble({
 
         <CopyMenu
           message={message}
-          onBurn={self && message.status === "sent" ? onBurn : undefined}
-          onReact={onReact}
+          onBurn={self && message.status === "sent" ? onBurn : undefined}          onReact={onReact}
           onReply={onReply}
           myMark={myMark}
         >
@@ -444,6 +449,7 @@ export function MessageBubble({
                 ? cn("bubble-self", position.first && "rounded-tr-[6px]", position.last && "rounded-br-[6px]", !position.first && !position.last && "rounded-tr-[18px] rounded-br-[18px]")
                 : cn("bubble-other", position.first && "rounded-tl-[6px]", position.last && "rounded-bl-[6px]"),
               message.status === "sending" && "opacity-60",
+              failed && "opacity-70",
               burning && "msg-burning",
             )}
           >
@@ -468,8 +474,9 @@ export function MessageBubble({
           <MarksBar message={message} onReact={onReact} />
         ) : null}
 
-        {/* meta: the machine's voice, under the last of a group */}
-        {position.last || message.ttlSec ? (
+        {/* meta: the machine's voice, under the last of a group. A
+            letter that did not leave says so wherever it sits. */}
+        {position.last || message.ttlSec || failed ? (
           <p
             className={cn(
               "t-meta mt-1.5 flex items-center gap-2 whitespace-nowrap tabular-nums",
@@ -480,6 +487,20 @@ export function MessageBubble({
               <span className="inline-flex items-center gap-1">
                 <span className="dot-pulse size-1.5 rounded-full bg-mute" aria-hidden />
                 Sending
+              </span>
+            ) : failed ? (
+              <span className="inline-flex items-center gap-1.5 text-terracotta">
+                <span className="size-1.5 rounded-full bg-terracotta" aria-hidden />
+                Not sent
+                {onRetry ? (
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="-my-1 rounded-[6px] px-1.5 py-1 font-medium text-charcoal underline decoration-hairline underline-offset-2 transition duration-150 hover:bg-wash hover:decoration-charcoal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-forest/45"
+                  >
+                    Try again
+                  </button>
+                ) : null}
               </span>
             ) : position.last ? (
               <span>{fmtTime(message.ts)}</span>

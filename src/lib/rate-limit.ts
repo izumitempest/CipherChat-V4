@@ -13,6 +13,12 @@ export const RELAY_BYTE_RATE = 1024 * 1024; // 1 MB/s
  *  (44 padded frames, about 4 MB) fits, and then the bucket is
  *  mostly empty again */
 export const RELAY_BYTE_BURST = 8 * 1024 * 1024; // 8 MB
+/** joins per second a socket may attempt, and the burst it may start
+ *  with. A client with several rooms rejoins all of them at once on a
+ *  reconnect, so the burst has to clear the 16-room cap with room to
+ *  spare; the sustained rate only bounds join/leave churn. */
+export const RELAY_JOIN_RATE = 2;
+export const RELAY_JOIN_BURST = 20;
 /** room creations per minute per IP */
 export const ROOM_CREATE_PER_MIN = 5;
 /** hard cap on a single socket message (memory-DoS guard) */
@@ -90,21 +96,40 @@ export function clientIp(request: Request): string {
   return request.headers.get("x-real-ip") ?? "local";
 }
 
+/** A multiplier for every per-IP budget, for a deployment where many
+ *  people share one visible address: the onion gateway (every visitor
+ *  arrives from the tor container) or a shared tunnel. 1 by default.
+ *
+ *  A value below 1, or not a number, is ignored, so a typo can only
+ *  make the limits LOOSER by a stated factor; it can never switch them
+ *  off or tighten them to nothing. Read at the limiter's construction,
+ *  which is module load, which is what deploy/.env is for. */
+export function rateLimitScale(): number {
+  const raw = Number(process.env.RATE_LIMIT_SCALE);
+  return Number.isFinite(raw) && raw >= 1 ? raw : 1;
+}
+
 /** Sliding-window limiter keyed by IP (room creation). */
 export class IpRateLimiter {
   private readonly hits = new Map<string, number[]>();
   private lastSweep = 0;
+  /** the per-window budget, after RATE_LIMIT_SCALE */
+  private readonly limit: number;
+  private readonly windowMs: number;
 
   constructor(
-    private readonly opts: { limit: number; windowMs: number },
+    opts: { limit: number; windowMs: number },
     private readonly now: () => number = Date.now,
-  ) {}
+  ) {
+    this.limit = Math.ceil(opts.limit * rateLimitScale());
+    this.windowMs = opts.windowMs;
+  }
 
   allow(ip: string): boolean {
     const t = this.now();
     this.sweep(t);
-    const arr = (this.hits.get(ip) ?? []).filter((x) => t - x < this.opts.windowMs);
-    if (arr.length >= this.opts.limit) {
+    const arr = (this.hits.get(ip) ?? []).filter((x) => t - x < this.windowMs);
+    if (arr.length >= this.limit) {
       this.hits.set(ip, arr);
       return false;
     }
@@ -119,10 +144,10 @@ export class IpRateLimiter {
    *  request — a slow memory-exhaustion of the web tier. One sweep per
    *  window; O(keys). */
   private sweep(t: number): void {
-    if (t - this.lastSweep < this.opts.windowMs) return;
+    if (t - this.lastSweep < this.windowMs) return;
     this.lastSweep = t;
     for (const [ip, arr] of this.hits) {
-      if (!arr.some((x) => t - x < this.opts.windowMs)) this.hits.delete(ip);
+      if (!arr.some((x) => t - x < this.windowMs)) this.hits.delete(ip);
     }
   }
 }

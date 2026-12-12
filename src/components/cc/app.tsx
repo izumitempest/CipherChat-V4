@@ -5,6 +5,7 @@
 "use client";
 
 import { Suspense, useEffect } from "react";
+import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
 import { InkMark } from "@/components/cc/mark";
 import { SealingOverlay } from "@/components/cc/sealing";
@@ -12,15 +13,30 @@ import { BurnOverlay } from "@/components/cc/burn-overlay";
 import { LegalSheetHost } from "@/components/cc/legal-sheet";
 import { NoticeStack } from "@/components/cc/notice-stack";
 import { LandingScreen } from "@/components/screens/landing";
-import { InviteScreen } from "@/components/screens/invite";
 import { RoomListColumn } from "@/components/screens/room-list";
-import { ChatScreen } from "@/components/screens/chat";
 import { parseRoomCode } from "@/lib/identity";
 import { syncBadge } from "@/lib/notifications";
 import { sessionRoomIds } from "@/lib/session";
 import { useApp } from "@/store/app";
 import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
 import { cn } from "@/lib/utils";
+
+// The room and the invite page are each their own chunk, fetched the
+// first time they are shown. The shell used to import every screen
+// statically, so the desk downloaded the whole room (composer, viewer,
+// sheets) before anyone had opened a letter. The landing and the desk
+// stay static: one of them is always the first thing shown, and a
+// chunk fetched at that moment would be a blank frame first. These
+// two only ever render on the client (after the store is ready), so
+// there is no server render to keep in step with.
+const InviteScreen = dynamic(
+  () => import("@/components/screens/invite").then((m) => m.InviteScreen),
+  { ssr: false },
+);
+const ChatScreen = dynamic(
+  () => import("@/components/screens/chat").then((m) => m.ChatScreen),
+  { ssr: false },
+);
 
 export default function CipherChatApp() {
   const init = useApp((s) => s.init);

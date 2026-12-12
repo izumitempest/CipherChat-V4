@@ -227,7 +227,3 @@ export function InkMark({
     </svg>
   );
 }
-
-/* Backwards-compatible alias: the mark's name changed with its
- * design; call sites that still say SealMark keep compiling. */
-export const SealMark = InkMark;

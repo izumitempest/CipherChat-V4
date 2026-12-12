@@ -62,6 +62,9 @@ server.log
 # Stale Prisma-side db dir: `prisma db push` has been known to drop one here
 # when run with cwd pinned to the schema folder; the runtime uses /db/ above.
 /prisma/db/
+# Database snapshots from deploy/backup.sh: the registry (member records,
+# hashed creator tokens). A `git add -A` must never be able to commit one.
+/deploy/backups/
 # npm lockfile materialized only inside CI for `npm audit` (bun.lock is the lock)
 package-lock.json
 # tool persistence, QA screenshots, uploaded scratch images, diagnostics

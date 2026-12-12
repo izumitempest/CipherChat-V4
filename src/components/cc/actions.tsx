@@ -78,25 +78,6 @@ export const DestructiveAction = forwardRef<HTMLButtonElement, ActionProps>(
   },
 );
 
-/** Compact primary for header placement: still a 44px target. */
-export const CompactAction = forwardRef<
-  HTMLButtonElement,
-  ButtonHTMLAttributes<HTMLButtonElement>
->(function CompactAction({ className, children, ...props }, ref) {
-  return (
-    <button
-      ref={ref}
-      className={cn(
-        "inline-flex h-11 select-none items-center justify-center gap-2 rounded-[12px] bg-forest px-4 font-sans text-[13.5px] font-medium tracking-[0.01em] text-paper transition duration-150 hover:bg-forest-deep active:scale-[0.99] disabled:pointer-events-none disabled:opacity-50",
-        className,
-      )}
-      {...props}
-    >
-      {children}
-    </button>
-  );
-});
-
 /** Quiet text action - never competes with the primary verb. */
 export const QuietAction = forwardRef<
   HTMLButtonElement,

@@ -61,13 +61,23 @@ ENV NODE_ENV=production \
     PORT=3000 \
     DATABASE_URL=file:/app/db/custom.db
 
-COPY --from=build /app/.next/standalone ./
+# Everything the server needs is owned by the user it runs as: a
+# --chown on the COPY, not a chown after it (which would copy every
+# file into a second layer).
+COPY --from=build --chown=node:node /app/.next/standalone ./
 # Prisma engines are sometimes missed by Next's file tracing — carry them.
-COPY --from=build /app/node_modules/.prisma ./node_modules/.prisma
-COPY --from=build /app/node_modules/@prisma ./node_modules/@prisma
-COPY deploy/entrypoint-web.sh /app/entrypoint.sh
+COPY --from=build --chown=node:node /app/node_modules/.prisma ./node_modules/.prisma
+COPY --from=build --chown=node:node /app/node_modules/@prisma ./node_modules/@prisma
+COPY --chown=node:node deploy/entrypoint-web.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh \
-    && mkdir -p /app/db
+    && mkdir -p /app/db \
+    && chown node:node /app /app/db
+
+# The server that faces the internet never runs as root. A fresh
+# db-data volume inherits /app/db's ownership; a volume written by an
+# older, root-run deployment is handed over by the migrate container,
+# which runs first and runs as root for exactly that.
+USER node
 
 # Liveness = the API tier answers a READ that touches the database.
 # GET a room id that cannot exist (lowercase never appears in the

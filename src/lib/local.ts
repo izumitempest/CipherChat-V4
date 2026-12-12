@@ -59,13 +59,6 @@ export function removeRoomCard(roomId: string): RoomCard[] {
   return cards;
 }
 
-export function clearUnread(): RoomCard[] {
-  const cards = loadRoomCards();
-  for (const c of cards) c.unread = false;
-  saveRoomCards(cards);
-  return cards;
-}
-
 /* ---------------- creator token (device-local, like the signing key) ---- */
 
 export function saveCreatorToken(roomId: string, token: string): void {
@@ -74,6 +67,13 @@ export function saveCreatorToken(roomId: string, token: string): void {
 
 export function loadCreatorToken(roomId: string): string | undefined {
   return localStorage.getItem(`cc.creator.${roomId}`) ?? undefined;
+}
+
+/** Forget a room's creator token: the room was made and never sealed,
+ *  or it is over (burned, closed). A token for a room nobody is in
+ *  used to stay on the device until the browser cleared storage. */
+export function clearCreatorToken(roomId: string): void {
+  localStorage.removeItem(`cc.creator.${roomId}`);
 }
 
 /* ---------------- verification marks ---------------- */

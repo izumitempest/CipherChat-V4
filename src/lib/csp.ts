@@ -1,9 +1,9 @@
 // The Content-Security-Policy.
 //
-// One nonce per request, made in the middleware and handed to Next
-// through the x-nonce header. Next puts it on the scripts it injects,
-// so the policy can name a nonce instead of waving every inline script
-// through with 'unsafe-inline'.
+// One nonce per request, made in the proxy (src/proxy.ts) and handed
+// to Next through the x-nonce header. Next puts it on the scripts it
+// injects, so the policy can name a nonce instead of waving every
+// inline script through with 'unsafe-inline'.
 //
 // Styles still need 'unsafe-inline': React writes inline styles, and
 // the app uses them on purpose (the composer grows with its draft,
@@ -43,7 +43,15 @@ export function buildCsp(nonce: string, dev: boolean): string {
     "form-action 'self'",
     // Next's bootstrap script carries the nonce; everything it loads
     // comes from this origin.
-    `script-src 'self' 'nonce-${nonce}'${dev ? " 'unsafe-eval'" : ""}`,
+    //
+    // 'wasm-unsafe-eval' is for the password: argon2id runs as
+    // WebAssembly (hash-wasm), and without this word the browser
+    // refuses to compile it. It lets WebAssembly through and nothing
+    // else: JavaScript eval stays shut. (The policy had no such word,
+    // so in a production build no room could be created or entered:
+    // every password was derived after a blocked compile. Development
+    // never saw it, because 'unsafe-eval' covers WebAssembly too.)
+    `script-src 'self' 'nonce-${nonce}' 'wasm-unsafe-eval'${dev ? " 'unsafe-eval'" : ""}`,
     "style-src 'self' 'unsafe-inline'",
     // The file viewer shows pictures through blob URLs, and the app
     // has inline images (the empty-state seal).

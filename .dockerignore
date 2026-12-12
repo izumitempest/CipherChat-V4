@@ -1,0 +1,71 @@
+# What the Docker build never needs.
+#
+# The build context is the REPOSITORY ROOT (deploy/Dockerfile.web and
+# deploy/Dockerfile.relay reach into src/ and prisma/), so without this
+# list every `docker compose build` ships the whole working tree to the
+# daemon: the installed dependencies, the git database, the local
+# databases, the QA screenshots and the real .env files among them.
+# None of them is ever COPYed into an image; they should not be sent
+# either.
+#
+# What the builds DO need stays reachable: package.json, bun.lock, the
+# config files, prisma/, src/, public/, the relay's three files, and
+# deploy/entrypoint-*.
+
+.git
+.idea
+.vscode
+.zed
+.mimosa
+.v2c
+.run
+.zscripts
+
+# dependencies and build output (built inside the image, never copied in)
+**/node_modules
+.next
+out
+coverage
+
+# live data and scratch
+db
+prisma/db
+deploy/backups
+test-results
+playwright-report
+tool-results
+qa
+download
+upload
+
+# QA, docs and reports
+tests
+tests_img
+assets
+*.pdf
+*.docx
+it-report.html
+package-lock.json
+tsconfig.tsbuildinfo
+worklog.md
+
+# logs
+*.log
+
+# the real environment files (the .example files are not build inputs
+# either, but they hold no secrets)
+.env
+.env.*
+deploy/.env
+deploy/.env.build
+deploy/bundle/.env
+
+# bundle and ops scripts: for humans and the release workflow, not images.
+# (deploy/entrypoint-web.sh is NOT in this list: the web image copies it.)
+deploy/bundle
+deploy/share.sh
+deploy/backup.sh
+deploy/MIGRATIONS.md
+deploy/TOR.md
+deploy/tor
+deploy/Caddyfile.onion

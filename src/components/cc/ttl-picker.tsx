@@ -6,7 +6,7 @@
 
 "use client";
 
-import { useState } from "react";
+import { useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Check, Hourglass } from "lucide-react";
 import { TTL_STEPS, clampTtl, isCustomTtl, TTL_MIN_SEC, TTL_MAX_SEC } from "@/lib/types";
 import { fmtTtlLong, fmtTtlShort } from "@/lib/format";
@@ -24,6 +24,25 @@ function seedUnit(sec: number): UnitKey {
   if (sec >= 3600 && sec % 3600 === 0) return "h";
   if (sec >= 60 && sec % 60 === 0) return "m";
   return "s";
+}
+
+/** The arrows inside a radio group move the choice, and the focus with
+ *  it. Without this the group only looked like one: the arrows did
+ *  nothing, and the keyboard had to cross every preset to get past. */
+function arrowTo(
+  e: ReactKeyboardEvent<HTMLElement>,
+  index: number,
+  count: number,
+  attribute: string,
+  choose: (next: number) => void,
+) {
+  let next = index;
+  if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (index + 1) % count;
+  else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (index - 1 + count) % count;
+  else return;
+  e.preventDefault();
+  choose(next);
+  e.currentTarget.querySelector<HTMLElement>(`[${attribute}="${next}"]`)?.focus();
 }
 
 export function TtlPicker({
@@ -71,10 +90,40 @@ export function TtlPicker({
   })();
   const draftClamped = draftSec > TTL_MAX_SEC;
 
+  // The Custom radio is the last one in the group.
+  const CUSTOM_INDEX = TTL_STEPS.length;
+  // Which radio is the group's tab stop: the chosen one. While the
+  // custom editor is out, it is Custom's, whatever the value is.
+  const checkedIndex =
+    custom || editing
+      ? CUSTOM_INDEX
+      : Math.max(
+          0,
+          TTL_STEPS.findIndex((step) => step.value === value),
+        );
+
+  function choosePreset(index: number) {
+    if (index === CUSTOM_INDEX) {
+      openEditor();
+      return;
+    }
+    const step = TTL_STEPS[index];
+    onChange(step.value);
+    setEditing(false);
+    if (step.value !== 0 && onFirstArm) onFirstArm();
+  }
+
   return (
-    <div role="radiogroup" aria-label="Message lifetime" className="space-y-1.5">
+    <div
+      role="radiogroup"
+      aria-label="Message lifetime"
+      className="space-y-1.5"
+      onKeyDown={(e) =>
+        arrowTo(e, checkedIndex, CUSTOM_INDEX + 1, "data-preset", choosePreset)
+      }
+    >
       <div className="grid grid-cols-4 gap-1.5">
-        {TTL_STEPS.map((step) => {
+        {TTL_STEPS.map((step, index) => {
           const selected = !editing && !custom && value === step.value;
           return (
             <button
@@ -82,11 +131,9 @@ export function TtlPicker({
               type="button"
               role="radio"
               aria-checked={selected}
-              onClick={() => {
-                onChange(step.value);
-                setEditing(false);
-                if (step.value !== 0 && onFirstArm) onFirstArm();
-              }}
+              data-preset={index}
+              tabIndex={checkedIndex === index ? 0 : -1}
+              onClick={() => choosePreset(index)}
               className={cn(
                 "h-11 rounded-[8px] border font-sans text-[12.5px] font-medium transition-colors duration-150",
                 selected
@@ -102,15 +149,14 @@ export function TtlPicker({
           type="button"
           role="radio"
           aria-checked={custom}
+          data-preset={CUSTOM_INDEX}
+          tabIndex={checkedIndex === CUSTOM_INDEX ? 0 : -1}
           onClick={() => {
-            if (custom && !editing) {
-              // already custom, let them adjust it
-              openEditor();
-            } else if (!custom) {
-              openEditor();
-            } else {
+            if (editing) {
               setEditing(false);
+              return;
             }
+            openEditor();
           }}
           className={cn(
             "flex h-11 items-center justify-center gap-1 rounded-[8px] border font-sans text-[12.5px] font-medium transition-colors duration-150",
@@ -152,14 +198,20 @@ export function TtlPicker({
               role="radiogroup"
               aria-label="Unit"
               className="flex h-10 items-center gap-0.5 rounded-[8px] border border-hairline bg-paper p-0.5"
+              onKeyDown={(e) => {
+                const at = UNITS.findIndex((u) => u.key === unit);
+                arrowTo(e, at, UNITS.length, "data-unit", (next) => setUnit(UNITS[next].key));
+              }}
             >
-              {UNITS.map((u) => (
+              {UNITS.map((u, index) => (
                 <button
                   key={u.key}
                   type="button"
                   role="radio"
                   aria-checked={unit === u.key}
                   aria-label={u.label}
+                  data-unit={index}
+                  tabIndex={unit === u.key ? 0 : -1}
                   onClick={() => setUnit(u.key)}
                   className={cn(
                     "h-9 rounded-[6px] px-2.5 font-sans text-[12px] font-medium transition-colors duration-150",

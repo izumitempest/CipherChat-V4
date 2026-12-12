@@ -17,13 +17,23 @@ That's it. No coding, no command-line wizardry.
 Download the CipherChat deploy bundle from this release page and unzip it:
 
 ```bash
-unzip cipherchat-deploy-v1.0.0-rc.2.zip
-cd cipherchat-deploy-v1.0.0-rc.2
+unzip cipherchat-deploy-v__VERSION__.zip
+cd cipherchat-deploy-v__VERSION__
 ```
+
+The images this bundle runs are pinned to this release. Nothing here
+follows `latest`, so the server does not change under you until you take
+the next bundle.
 
 ## Step 2: Configure
 
-Open the `.env` file in a text editor and fill in two values:
+Copy the example configuration and open it in a text editor:
+
+```bash
+cp .env.example .env
+```
+
+Fill in two values:
 
 ```
 # Generate this: openssl rand -hex 24
@@ -38,11 +48,25 @@ CADDY_SITE=your-domain.com
 - **CADDY_SITE**: Your domain name. Caddy will automatically get a free
   SSL certificate (HTTPS) for it.
 
+The rest of the file is optional. Two settings worth knowing about:
+
+- **RATE_LIMIT_SCALE**: set it (say, `20`) if many people will reach your
+  server from one address (an onion gateway, a shared tunnel). Every
+  per-address limit is multiplied by it.
+- **METRICS_TOKEN**: set it if you want to scrape `/api/metrics`. Without
+  it the route does not exist.
+
 Save the file and close it.
 
 ## Step 3: Start
 
-Run this command:
+Either run the launcher, which makes the `.env` for you if it is missing:
+
+```bash
+./start.sh
+```
+
+or start the stack directly:
 
 ```bash
 docker compose up -d
@@ -72,6 +96,22 @@ including the database:
 docker compose down -v
 ```
 
+## Backups
+
+The database holds the room registry (public keys and room settings, never
+messages). `./backup.sh` takes a consistent copy while the server is
+running, writes it to `backups/` with a checksum, and keeps the last 14:
+
+```bash
+./backup.sh                      # back up now (the server keeps running)
+docker compose stop web          # a restore needs the web server stopped
+./backup.sh restore <file>       # put a backup back (it checks the checksum)
+docker compose up -d web         # and start it again
+```
+
+The script refuses to restore while the web server is running, and
+refuses a backup whose checksum no longer matches.
+
 ## Troubleshooting
 
 | Problem | Fix |
@@ -81,6 +121,8 @@ docker compose down -v
 | Site won't load | Make sure ports 80 and 443 are open on your server firewall |
 | SSL certificate error | Make sure your domain points to this server's IP address |
 | Can't create a room | Check `.env` has `RELAY_INTERNAL_TOKEN` set |
+| Composer says "Reconnecting" and never stops | The web app and the relay disagree on `RELAY_INTERNAL_TOKEN`, or the relay cannot be reached. Run `docker compose logs relay` and check the token is the same one you set |
+| A letter says "Not sent" | The relay did not take it. Press **Try again**; if it keeps happening, check the relay's logs |
 
 ## Security notes
 
@@ -92,15 +134,27 @@ docker compose down -v
 
 ## Upgrading
 
-To upgrade to a new version:
+Take the deploy bundle from the new release, keep your `.env`, and start
+it from its folder (it uses the same volume names, so the database comes
+along):
 
 ```bash
-docker compose down
-docker compose pull
+cd cipherchat-deploy-v__VERSION__   # the NEW bundle's folder
+cp ../cipherchat-deploy-vOLD/.env .env
 docker compose up -d
 ```
 
-Your rooms and database are preserved.
+The migration step backs the database up and applies any pending schema
+changes before the new web server starts. Your rooms and database are
+preserved.
+
+Use the new bundle's `docker-compose.yml` and `Caddyfile` together, not
+one without the other: the edge is an image this project publishes, and
+a stock Caddy cannot load this Caddyfile.
+
+Coming from a bundle up to rc3? Those bundles could not work in a
+production build (the release notes say why). The procedure above is
+all it takes: a fresh start and an upgrade are the same steps.
 
 ## Help
 

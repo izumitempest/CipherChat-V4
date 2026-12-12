@@ -46,6 +46,7 @@ export const useApp = create<AppState>()(
       members: {},
       typing: {},
       relayOnline: false,
+      relayRooms: {},
       resealing: {},
       sealing: null,
       burn: null,

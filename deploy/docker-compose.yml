@@ -1,13 +1,34 @@
-# CipherChat production: one plain VPS, TLS from a stock compose file.
+# CipherChat production: one plain VPS, TLS from one compose file.
 #
 #   cp .env.example .env      # set RELAY_INTERNAL_TOKEN, CADDY_SITE
-#   docker compose up -d
+#   docker compose up -d --build
 #   → https://<CADDY_SITE>
 #
 # `docker compose down -v` also removes the database volume. That is
 # the self-host story's off-switch. Burn first if you mean it.
+#
+# The edge is not the stock Caddy image: the Caddyfile uses the
+# rate_limit directive, which a stock Caddy does not carry. The caddy
+# service builds deploy/Dockerfile.caddy (Caddy plus that module).
 
 name: cipherchat
+
+# Every service runs without a way to gain privileges, and under a
+# ceiling on memory: the relay and the API tier both take traffic from
+# the internet, and a leak should be able to restart a container, not
+# the host.
+#
+# What each service is, in one place:
+#
+#   web, relay   unprivileged accounts (USER in their Dockerfiles)
+#   migrate      root, on purpose, for one run: it hands a database
+#                volume written by an older, root-run deployment over
+#                to the web's account, which takes CAP_CHOWN
+#   caddy        the stock image's root account, with every capability
+#                but one dropped (see the service)
+x-hardened: &hardened
+  security_opt:
+    - no-new-privileges:true
 
 services:
   # The migration step. Runs once per deploy, applies the pending
@@ -23,6 +44,11 @@ services:
     volumes:
       - db-data:/app/db
     restart: "no"
+    <<: *hardened
+    deploy:
+      resources:
+        limits:
+          memory: 1g
 
   web:
     build:
@@ -39,12 +65,25 @@ services:
       RELAY_PRESENCE_URL: http://relay:3004
       # Public origin. Resolves OG/social image URLs.
       NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-http://localhost}
+      # A multiplier for every per-IP limit, for a deployment where many
+      # people share one visible address (the onion gateway, a shared
+      # tunnel). 1 is the default; a value below 1 is ignored.
+      RATE_LIMIT_SCALE: ${RATE_LIMIT_SCALE:-1}
+      # Optional. When set, GET /api/metrics answers only to a request
+      # carrying it (Authorization: Bearer <token>). When empty, the
+      # route answers 404 and exposes nothing.
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
       NODE_ENV: production
       HOSTNAME: 0.0.0.0
       PORT: 3000
     volumes:
       - db-data:/app/db
     restart: unless-stopped
+    <<: *hardened
+    deploy:
+      resources:
+        limits:
+          memory: 1536m
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -64,12 +103,19 @@ services:
       # So the relay can name the deployed site in its default list.
       CADDY_SITE: ${CADDY_SITE:-localhost}
     restart: unless-stopped
+    <<: *hardened
+    deploy:
+      resources:
+        limits:
+          memory: 512m
     expose:
       - "3003" # socket.io relay (only Caddy reaches it)
       - "3004" # internal presence; only the web service should ask
 
   caddy:
-    image: caddy:2
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.caddy
     ports:
       - "80:80"
       - "443:443"
@@ -77,11 +123,32 @@ services:
       # localhost → internal CA (browser warning; testing).
       # chat.example.com → automatic Let's Encrypt.
       CADDY_SITE: ${CADDY_SITE:-localhost}
+      # Requests per second per client address that may reach the API
+      # and the relay route before the edge answers 429. A flood guard,
+      # not a quota: the app's own limits are far stricter.
+      CADDY_RATE_LIMIT_EVENTS: ${CADDY_RATE_LIMIT_EVENTS:-100}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
     restart: unless-stopped
+    <<: *hardened
+    # The edge is the one service the whole internet can reach, and it
+    # runs on the stock image's root account: making it unprivileged
+    # means handing the certificate volume over on every upgrade, and
+    # depending on the engine raising ambient capabilities. So its
+    # capabilities are narrowed instead. It keeps the one for listening
+    # on 80 and 443 and drops the rest: with root or without it, this
+    # container cannot change a file's owner, switch users, load a
+    # kernel module, or mount anything.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    deploy:
+      resources:
+        limits:
+          memory: 128m
     depends_on:
       web:
         condition: service_started

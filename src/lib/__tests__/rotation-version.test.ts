@@ -14,7 +14,14 @@
 //
 // The residual: two rotations in the same epoch that draw the same
 // 32-bit offset would still collide. That is one in four billion, and
-// it is the price of not asking the server for every version.
+// it is what asking the server for a number buys out: a rotation the
+// server numbered uses that number as the OFFSET inside the epoch, so
+// two rotations it numbered differently are two versions for certain.
+//
+// The server's number is never a version by itself. Used raw it broke
+// the room twice over: the first number issued is 0, and kv 0 is the
+// wire marker for the entry key; the second is 1, which every peer
+// already holds as the entry key's version.
 
 import { describe, it, expect } from "vitest";
 import { ROTATION_VERSION_SPAN, rotationEpochOf, rotationVersion } from "@/lib/protocol";
@@ -118,6 +125,71 @@ describe("the rotation version policy", () => {
 
     // Traffic flows under the converged key.
     const msg = await bob.cipher.sealText({ text: "one room again" });
+    expect((await alice.cipher.open(msg[0])).type).toBe("text");
+  });
+});
+
+describe("a rotation the server numbered", () => {
+  it("the server's number is the offset inside the epoch, never the version", async () => {
+    const entryKey = await randomAesKey();
+    const [alice] = await makeRoom(ROOM, ["m-alice"], entryKey);
+    // The second number the server ever issues is 1. As a version that
+    // is the entry key's own number, which every peer already holds.
+    await alice.cipher.rotateTo(3, false, 1);
+    expect(alice.cipher.kv).toBe(3 * ROTATION_VERSION_SPAN + 1);
+    expect(alice.cipher.kv).not.toBe(1);
+    expect(rotationEpochOf(alice.cipher.kv)).toBe(3);
+  });
+
+  it("zero means the server issued no number: the offset is this client's own", async () => {
+    const entryKey = await randomAesKey();
+    const [alice] = await makeRoom(ROOM, ["m-alice"], entryKey, {
+      randomOffset: () => 500,
+    });
+    await alice.cipher.rotateTo(3, false, 0);
+    expect(alice.cipher.kv).toBe(3 * ROTATION_VERSION_SPAN + 500);
+  });
+
+  it("a number that is not a positive whole offset is no number at all", async () => {
+    for (const bogus of [-4, 2.5, ROTATION_VERSION_SPAN, ROTATION_VERSION_SPAN + 1, Number.NaN]) {
+      const entryKey = await randomAesKey();
+      const [alice] = await makeRoom(ROOM, ["m-alice"], entryKey, {
+        randomOffset: () => 777,
+      });
+      await alice.cipher.rotateTo(3, false, bogus);
+      expect(alice.cipher.kv, String(bogus)).toBe(3 * ROTATION_VERSION_SPAN + 777);
+    }
+  });
+
+  it("a number the client has already passed takes the next epoch, and still climbs", async () => {
+    const entryKey = await randomAesKey();
+    const [alice] = await makeRoom(ROOM, ["m-alice"], entryKey);
+    await alice.cipher.rotateTo(3, false, 7);
+    const held = alice.cipher.kv;
+    expect(held).toBe(3 * ROTATION_VERSION_SPAN + 7);
+    // The server hands out 2 (it numbers globally, and another member
+    // may have spent 3 through 7 in a later round). The version has to
+    // be greater than the one held, so it cannot be 3:2.
+    await alice.cipher.rotateTo(3, false, 2);
+    expect(alice.cipher.kv).toBe(4 * ROTATION_VERSION_SPAN + 2);
+    expect(alice.cipher.kv).toBeGreaterThan(held);
+  });
+
+  it("two rotations the server numbered differently never collide, and converge", async () => {
+    const entryKey = await randomAesKey();
+    const [alice, bob] = await makeRoom(ROOM, ["m-alice", "m-bob"], entryKey);
+    // Both fall back at once, as they do when nobody answered the key
+    // request. The server numbered Alice's 5 and Bob's 6.
+    const a = await alice.cipher.rotateTo(3, false, 5);
+    const b = await bob.cipher.rotateTo(3, false, 6);
+    expect(alice.cipher.kv).not.toBe(bob.cipher.kv);
+
+    // The higher number wins, on both sides.
+    expect(await bob.cipher.open(a[0])).toMatchObject({ type: "reject" });
+    expect(await alice.cipher.open(b[0])).toMatchObject({ type: "offer-installed" });
+    expect(alice.cipher.kv).toBe(bob.cipher.kv);
+
+    const msg = await bob.cipher.sealText({ text: "numbered, and whole" });
     expect((await alice.cipher.open(msg[0])).type).toBe("text");
   });
 });

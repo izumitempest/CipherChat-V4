@@ -756,3 +756,414 @@ The check. The README's claims were read against the code, not from
 memory: `TTL_STEPS` and the ttl bounds in `src/lib/types.ts`, the
 suite names in the test directories, the relay's `dev` script, the
 CI workflow, the compose file.
+
+## 17. The production stack, run for real (B46, B47, B48, B49)
+
+The rounds above were found by reading. This one turned on the first
+day of running: the four images were built, the stack was brought up
+behind its own edge, and the Playwright suites were pointed at it.
+Nine of the first twelve tests failed, and all nine had one cause.
+
+The sections that follow (17 to 23) are one round. They were written
+as the fixes landed and checked, and each says what the check was, and
+what it was not.
+
+### A production build could not make a room (B46)
+
+The bug. `buildCsp` gives production a `script-src` of `'self'` and a
+nonce, and nothing else. The password is stretched by argon2id through
+`hash-wasm`, which is WebAssembly, and a browser will not compile
+WebAssembly under a policy that names neither `'wasm-unsafe-eval'` nor
+`'unsafe-eval'`. Every create and every join failed after the password
+step, and the sheet blamed the connection. Development never showed it:
+its half of the same string carries `'unsafe-eval'`.
+
+The fix. One word in `src/lib/csp.ts`, for both builds:
+`'wasm-unsafe-eval'`. It permits WebAssembly and nothing else.
+
+The check. `src/lib/__tests__/csp.test.ts` asserts the words of the
+policy for both builds, and that production still refuses `eval` and
+inline scripts. The Playwright suite has a test that collects every
+violation the browser reports while a room is made and written in, and
+expects none. The golden path, which could not take its first step
+before, runs to its last against the built images.
+
+Still rough. The guard listens on one flow. A screen the suite never
+opens could still ask for something the policy refuses.
+
+### The theme script had no nonce (B47)
+
+The bug. `next-themes` writes an inline script to set the class on
+`<html>` before the first paint. The root layout never gave it the
+nonce, so the policy blocked it. Seventeen of the page's eighteen
+scripts carried the nonce; this was the one that did not.
+
+The fix. The root layout reads `x-nonce` with `headers()` and hands it
+to `ThemeProvider`. The page was already rendered per request (a nonce
+policy requires that), so nothing new is paid.
+
+The check. The same E2E guard. Against the unfixed image, in the
+browser's console, this was the first violation to show, ahead of the
+two for argon2id.
+
+### The microphone was forbidden (B48)
+
+The bug. `Permissions-Policy: microphone=()`, in `src/middleware.ts`
+and in `next.config.ts`. That tells the browser the page may never use
+the microphone. It is a refusal of the voice note, not a privacy
+setting.
+
+The fix. `microphone=(self)`, in both places, with a comment each way
+naming the other.
+
+The check. The E2E reads the header off the served page. What a voice
+note then does with a microphone is not tested anywhere: the suite has
+no audio.
+
+### The images could not start (B49)
+
+The bug. Two of them. `deploy/Dockerfile.relay` did not copy
+`socket-token.ts`, which `index.ts` imports, so the relay could not
+load. The Caddyfile uses `rate_limit`, which the stock `caddy:2` image
+does not carry, so the edge refused its configuration. This is why the
+E2E job on main stopped at "Wait for the stack to answer", and why B46
+and B47 had no witness for as long as they did.
+
+The fix. The file is copied. The edge is built (`deploy/Dockerfile.caddy`)
+with `github.com/mholt/caddy-ratelimit@v0.1.0`, and that Dockerfile
+fails if the Caddyfile does not parse with the module in the binary.
+The release publishes that image beside the other three.
+
+The check. The stack comes up and stays up through four full E2E runs.
+`src/lib/__tests__/relay-service.test.ts` starts the real relay with
+Bun and runs twenty cases against it. The edge was also started on
+fresh volumes with HTTPS through Caddy's own authority: it issued and
+stored a certificate and answered 200.
+
+Still rough. CI has not run since: nothing was pushed. Let's Encrypt
+itself was not exercised (it needs a public name); the internal
+authority writes to the same place.
+
+## 18. The relay asks for a token and keeps only ids (B50, B51, B52)
+
+### The token was optional (B50)
+
+The bug. `room:join` verified the socket token "if present". A socket
+that sent none was seated in any room by its id.
+
+The fix. The token is mandatory. The relay checks it, and checks that
+the room and the member in it are the ones the join names, and binds
+the socket to that member. Anything else and the socket is closed. A
+member id has to look like one (`src/lib/relay-join.ts`).
+
+The check. Twenty cases on the live relay, six of them joins that ought
+to be refused. Through the edge, in the E2E: a bare engine.io client
+opens a session, joins with no token, and is closed.
+
+### The relay kept names and keys (B51)
+
+The bug. The join record held `alias`, `colorIdx`, `pubkey` and
+`ecdhPub`; `member:joined` carried the whole record to the room, and
+the relay logged the alias in clear.
+
+The fix. The relay keeps member ids. Its events name members and
+nothing else: `room:state`, `member:joined`, `member:presence`,
+`member:left`, `member:expired` and `key:request` all carry ids, and
+the logs carry the last six characters of one.
+
+The check. The live-relay cases read the events and assert their
+shape. The E2E does what it always did, which is the point: four
+members find each other with nothing but ids on the wire.
+
+### Two version 2 handlers outlived version 2 (B52)
+
+The bug. `message:burn` rebroadcast a burn for any message id with
+whatever sender and signature the sender put on it, and `member:typing`
+put an alias on the wire in clear. No version 3 client sent either.
+
+The fix. Both are gone.
+
+The check. The live-relay cases assert that neither event exists on
+the relay any more, and that a socket sending one hears nothing back.
+
+## 19. The room's keys (B53, B54, B55, B56)
+
+### The server's number is an offset (B53)
+
+The bug. `rotateTo(serverEpoch, rot, serverVersion)` made the new key
+version the server's number itself. The route counts from zero inside
+an epoch, so the first number is 0, which is the wire's marker for
+"sealed under the entry key", and the second is 1, which every member
+already holds.
+
+The fix. A number from the server is the offset inside the server's
+epoch: the version is `epoch * ROTATION_VERSION_SPAN + offset`. Zero,
+or no number at all, means none was issued, and the client assigns
+its own.
+
+The check. `src/lib/__tests__/rotation-version.test.ts`: a rotation
+the server numbered lands where the pair says, never on 0 or 1, and
+two members numbered in turn never share a version. The E2E paths
+that rotate (leave, silent exit, re-key, password change) all cross
+afterwards.
+
+### Re-key is a rotation (B54)
+
+The bug. `rekeyRoom` made a new entry key and sealed, for each member,
+an offer of the room's current version whose key was that entry key,
+wrapped in that same entry key. No other member could open it. The
+room's key did not change, and the session was flagged `legacy`.
+
+The fix. A re-key calls the same `rotateTo(epoch, false, version)` as
+every other re-seal: a fresh random key at the next version, wrapped
+pairwise over ECDH and in the entry key.
+
+The check. The E2E: the creator re-keys, both members read each other
+afterwards, and a newcomer with the password is handed the new key.
+
+### The password change stays in the browser (B55)
+
+The bug. `PUT /password` took the new password and derived the bundle
+on the server. And in a room still on its password-derived key, the
+creator's cipher swapped that key for the new one and nobody else's
+did: the creator was alone on a key.
+
+The fix. Three parts.
+
+1. The bundle and the join verifier are derived in the creator's
+   browser. The route receives `{ verifier, joinProof, creatorToken }`
+   and nothing else, and refuses a bundle outside the KDF policy.
+2. A room on its entry key is re-sealed under a random key before the
+   entry key changes, so the password is no longer the room's key by
+   the time it changes.
+3. The old entry key is retired, not dropped (`replaceEntryKey` in
+   `src/lib/room-protocol.ts`). A member who has not re-entered still
+   wraps their offers in it; for the grace window the creator can
+   still open those, and nothing is ever sealed with it again. At most
+   two are kept.
+
+The rule this leaves, written into the README: a password change locks
+the door, it does not clear the room. Members who are in keep talking;
+anyone who leaves or reconnects needs the new password.
+
+The check. `src/lib/__tests__/entry-key-retirement.test.ts`, five
+cases: what a retired key wrapped still opens, nothing is sealed with
+it, it opens nothing after the grace window, two back is the limit, and
+the new entry key seals in a room still on kv 1. The route's tests in
+`route-authority.test.ts`. The E2E: the creator changes the password,
+the two members keep talking both ways, the old password is refused
+for a newcomer, the new one is taken, and a member who refreshes is
+locked until they enter the new one.
+
+Still rough. The re-seal and the entry-key change are two steps with a
+gap between them: a frame the other member sends in that gap is sealed
+under a key the creator has just retired from sealing, and opens only
+through the retired list. It is a second or two, and the grace window
+covers it.
+
+### A refused session locks (B56)
+
+The bug. `refreshMembers` began with `if (!res.ok) return;`. Once the
+registry was refusing a member's proof, that member's room looked
+open and was not.
+
+The fix. A 403 on the roster locks the room (`lockRoom`): the session
+is torn down and the locked view asks for the password. A 404 closes
+it as expired. Reads are sequenced per room, so an older answer cannot
+land over a newer one.
+
+The check. The E2E password-change path is this: the member who
+refreshed is locked, the old password does not open the room, the new
+one does.
+
+## 20. The store, between the room and the relay (B57 to B62)
+
+### The room the socket is in (B57)
+
+The bug. The relay hears a socket only in the rooms it has joined. The
+composer checked `relayOnline` and nothing else, and socket.io does not
+reconnect by itself after the server closes a socket. After a refused
+join, the line looked up, the composer took letters, and they went
+nowhere.
+
+The fix. The store knows which rooms the socket is in (`relayRooms`,
+kept by `src/store/relay-join.ts`). The composer closes until the room
+is among them. Every emitter checks. A join with no answer is tried
+again with backoff, and after a kick the transport reconnects on its
+own, waiting 2 s, then 4, up to 30 s.
+
+The check. The E2E: one member's line is taken down and brought back.
+The composer closes while it is down and opens when the room is on the
+relay again, and letters cross both ways. The wiring test asserts a
+letter written with no session behind the room goes nowhere and is
+kept nowhere.
+
+Still rough. socket.io notices a dead line only when its ping goes
+unanswered, so that test takes near two minutes of real time.
+
+### A letter with no ack (B58)
+
+The bug. The relay drops a frame silently when a member is over its
+budget. The letter stayed on "Sending".
+
+The fix. A delivery clock: twenty seconds without the relay's ack and
+the letter is marked failed, says "Not sent", and offers "Try again"
+(`retryMessage`), which seals and sends it again from the copy in the
+message memory.
+
+The check. The bubble, rendered: a failed letter says so, offers to
+try again when there is a way to, does not when there is not, and is
+not said to be sending. The clock itself (`armDeliveryClock`) is not
+under unit test.
+
+### The room's clock ran only on the chat screen (B59)
+
+The fix. The store arms the clock when the room is entered and when
+the creator changes the lifetime, wherever the screen is
+(`armRoomExpiry` in `src/store/timers.ts`).
+
+The check. `src/store/__tests__/timers.test.ts`, six cases: it fires
+at the deadline and once, not at all for a room that lives until it
+is burned, now for a deadline already past, at the moved deadline when
+it is armed again, across the largest delay `setTimeout` takes (a
+thirty-day room), and not at all once the room is left.
+
+### The room that was on the relay and not on the desk (B60)
+
+The bug. `enterRoom` touched the card instead of making it, and wrote
+`lastMembers: 1`.
+
+The fix. The card is made if the desk does not have it, and the member
+count is the roster's.
+
+The check. The E2E: a member leaves, comes back through the invite
+link, and the card is on the desk; after a refresh it is locked and
+still says three.
+
+### The porch's hand-off stayed up (B61)
+
+The check. The E2E: `/?app=1&create=1#/new` opens the create form once
+and cleans the URL; away and back, it stays closed.
+
+### A verified mark did not show (B62)
+
+The fix. `markVerified` gives the room a fresh array.
+
+The check. None. The wiring test says the action exists.
+
+## 21. The server's doors (B63, B64)
+
+### Metrics (B63)
+
+The fix. `METRICS_TOKEN`; the route answers only to
+`Authorization: Bearer <token>`, compared through a SHA-256 digest in
+constant time (`src/lib/metrics-auth.ts`), sends `no-store`, and
+counts two things it did not: rooms and members that are live.
+
+The check. `metrics-auth.test.ts` and the route tests. In the stack:
+with the variable unset the route is 404 with any credential; with it
+set, 404 for none, for a wrong one, and for the right one under the
+wrong scheme, and 200 for the bearer.
+
+### Eviction asks the caller to sign (B64)
+
+The fix. `{ memberId, callerId, ts, sig }`, with `sig` checked against
+the caller's registered signing key (`src/lib/evict-proof.ts`) before
+the relay is asked anything. The client signs with the room's signing
+key (`signEvictionProof`) and retries a network failure after 30 s.
+
+The check. `evict-proof.test.ts` and the route's tests. The E2E: a
+window is closed without a leave, and after the two-minute grace the
+others are told it drifted away, the room re-seals, and the password
+still lets a member back in.
+
+## 22. Next 16, the bundle, the keyboard (B65, B66, B67, B71, B72)
+
+### `proxy` (B65)
+
+`src/middleware.ts` is `src/proxy.ts`, exporting `proxy`. Same matcher,
+same headers. The deprecation is gone from the build.
+
+### The room is its own chunk (B66)
+
+The bug. `next/dynamic` was called from a server component, where it
+does not split client code. The whole product was in the first load of
+the porch.
+
+The fix. Three server components (`src/components/faces/`) choose what
+to render; a client shell loads the chat and invite screens with
+`next/dynamic` and `ssr: false`, which is the only place that option is
+allowed.
+
+The check. The production build's route table: the room's code is a
+separate chunk of about 174 KB, not in the porch's first load.
+
+### The composer keeps a letter that failed (B67)
+
+The fix. Text, attachment, view-once and the reply are put back, with
+a toast.
+
+The check. None beyond the E2E's sends succeeding.
+
+### Space on "Dismiss" (B71)
+
+The fix. Two sibling buttons where there was a button inside a
+`role="button"` div.
+
+The check. The E2E: the banner rises, focus goes to "Dismiss", Space
+dismisses it, and the room is not opened.
+
+### The lifetime picker (B72)
+
+The fix. One tab stop, the chosen one; the arrows move the choice and
+the focus together.
+
+The check. None.
+
+## 23. Deploy and CI (B68, B69, B70)
+
+### The backup is a snapshot (B68)
+
+The fix. `deploy/backup.sh` takes the backup with `VACUUM INTO`, from
+a one-off container of the web image, so the server keeps serving
+while it happens. A restore insists the web service is stopped and the
+checksum matches. A missing argument is the usage line, not an
+unbound-variable error.
+
+The check. Against the running stack: a backup taken while the server
+served read clean on this machine, with the same counts as the
+database (25 rooms, 29 members); a restore was refused while the
+server ran; with it stopped, the restore put the database back exactly
+(a room made after the snapshot was gone, one made before it was
+there); a tampered backup was refused by its checksum.
+
+Still rough. The S3 upload and the path for a database that is a file
+on the host were not run.
+
+### `sed -i.bak` (B69)
+
+The check. None: `share.sh` was read. BSD `sed` takes the argument
+after `-i` as a suffix, which is why the edit needs one.
+
+### Ceilings, and a pinned Bun (B70)
+
+The fix. Memory limits on every service (1 GB for the migration, 1.5 GB
+for web, 512 MB for relay, 128 MB for the edge), `no-new-privileges` on
+every service, Bun 1.4.5 in both CI jobs.
+
+The edge keeps the stock image's root account and keeps one capability,
+`NET_BIND_SERVICE`, with every other one dropped. Making it
+unprivileged was considered and not done: it would mean handing the
+certificate volume over on every upgrade, and depending on the engine
+raising ambient capabilities for a non-root user. The migration
+container stays root on purpose, to hand an old database volume to the
+web's account, which takes `CAP_CHOWN`.
+
+The check. The three compose files parse, with the edge resolving to
+the one capability. With the edge started on that configuration: HTTP
+200, the relay's route answering, a first start on fresh volumes
+issuing a certificate over HTTPS, and inside the container `chown` and
+a new mount namespace both refused to root.
+
+Still rough. The onion override was parsed, not run: there is no Tor
+here.

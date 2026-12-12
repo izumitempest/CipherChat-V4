@@ -102,13 +102,15 @@ Mail the address above for anything a room itself cannot fix.
 ## What the edge sends
 
 The app sends a Content-Security-Policy with a fresh nonce per
-request, made in a middleware and handed to Next through the `x-nonce`
-header, so the policy names the nonce instead of waving every inline
-script through with `unsafe-inline`. With it: nosniff, no-referrer,
-DENY framing, a permissions policy that closes the camera and the
-microphone, cross-origin isolation, and HSTS in production. The static
-files get the same headers from `next.config.ts`, and the Caddy edge
-sets them too.
+request, made in the proxy (`src/proxy.ts`, which is what Next 16 calls
+the middleware) and handed to Next through the `x-nonce` header, so the
+policy names the nonce instead of waving every inline script through
+with `unsafe-inline`. With it: nosniff, no-referrer, DENY framing, a
+permissions policy that closes the camera, geolocation, payment and USB
+and lets the app itself alone at the microphone (voice notes),
+cross-origin isolation, and HSTS in production. The static files get
+the same headers from `next.config.ts`, and the Caddy edge sets them
+too.
 
 The relay answers only the app's origin, from
 `RELAY_ALLOWED_ORIGINS`, with the local app and the deployed site as
@@ -186,16 +188,119 @@ it not. All of it is fixed in this round, each fix names its file.
    `colorIdx` clamped on re-join as on join. The relay's internal token
    check refuses everything when unset and compares in constant time.
 
+## Hardening round 2026-12
+
+A second audit, of the whole stack this time (client store, relay,
+routes, deployment). Each fix names its file.
+
+1. The relay admitted a join with no token. The socket token was
+   optional: any socket that named a room id and a member id was shown
+   the room's roster and every frame after it. A join is now only as
+   good as a token the registry minted for a member who proved the
+   password, and it has to name the same room and member; anything else
+   closes the socket. The relay keeps no keys or names at all, and the
+   events that travelled in plaintext (typing whispers, spent notices,
+   early burns) are gone: they ride the encrypted frames.
+   (`mini-services/relay-service/index.ts`, `src/lib/relay-join.ts`)
+2. Changing a room's password sent the password to the server, which
+   derived the key bundle from it. The bundle and the join verifier are
+   derived in the creator's browser now; the route receives those and
+   nothing else, and refuses a bundle outside the KDF policy or a
+   change without its verifier. (`password/route.ts`,
+   `src/store/sessions.ts`)
+3. A silent eviction asked with two bare member ids. The route now
+   requires the caller's signature over the room, the caller, the
+   target and the time, checked against the registered key before the
+   relay is consulted. (`evict/route.ts`, `src/lib/evict-proof.ts`)
+4. `/api/metrics` was open to anyone. It answers only to its bearer
+   token (`METRICS_TOKEN`), and does not exist without one.
+   (`src/app/api/metrics/route.ts`, `src/lib/metrics-auth.ts`)
+5. A number the server issued for a rotation was used as the key
+   version itself. The first is 0, the wire marker for the entry key,
+   and the second is 1, which every peer already holds. The number is
+   the offset inside the rotation epoch now. (`src/lib/room-protocol.ts`)
+6. The permissions policy closed the microphone for the whole document,
+   which made voice notes impossible. It allows the app's own origin.
+   (`src/proxy.ts`, `next.config.ts`)
+7. The web and relay images ran as root, and the compose services had
+   no privilege or memory ceiling. Both run unprivileged with
+   `no-new-privileges`, and each has a limit. The edge keeps the stock
+   image's root account and keeps a single capability, the one for
+   ports 80 and 443; every other one is dropped, so it cannot change a
+   file's owner, switch users or mount anything. The migration
+   container stays root for its one run, to hand an old database volume
+   to the web's account. (`deploy/Dockerfile.web`,
+   `deploy/Dockerfile.relay`, `deploy/docker-compose.yml`)
+8. The edge had no flood guard. Caddy carries the `rate_limit` module
+   now, scoped to the API and relay routes, at a rate far above the
+   app's own limits. For a deployment where every visitor shares one
+   address (an onion gateway, a shared tunnel) `RATE_LIMIT_SCALE`
+   multiplies the per-address limits. (`deploy/Dockerfile.caddy`,
+   `deploy/Caddyfile`, `src/lib/rate-limit.ts`)
+9. The policy blocked the password. A production build's
+   Content-Security-Policy had no `'wasm-unsafe-eval'`, and argon2id
+   is WebAssembly, so no room could be created or entered. The word is
+   in `script-src` now; it lets WebAssembly compile and leaves
+   JavaScript `eval` shut. The one inline script the app writes itself
+   (the theme, before first paint) carries the nonce. A test collects
+   every violation the browser reports while a room is made.
+   (`src/lib/csp.ts`, `src/app/layout.tsx`)
+10. "Re-key room" did not re-key. It replaced the entry key and sealed
+   the offers in that same key, which no other member had: the room's
+   key never changed, and nobody could read the offers. It is a
+   rotation now, the same one a departure runs. (`src/store/sessions.ts`)
+11. A password change in a room still keyed by its password left the
+   creator alone on the new key. The room is re-sealed under a random
+   key before the entry key changes, and the old entry key is retired:
+   it still opens what it wrapped, for the grace window, and nothing
+   is sealed with it again. A member whose proof the registry refuses
+   has the room locked rather than left looking open.
+   (`src/store/registry.ts`, `src/store/sessions.ts`,
+   `src/lib/room-protocol.ts`)
+12. A rotation that took a number from the server used it as the key
+   version. The first two numbers are 0, the wire's marker for the
+   entry key, and 1, which every member already holds. The number is
+   the offset inside the server's epoch. (`src/lib/room-protocol.ts`)
+13. The backup was a file copy of a live database. It is a snapshot
+   SQLite takes itself, and a restore refuses to run over an open
+   database or a backup whose checksum has changed.
+   (`deploy/backup.sh`)
+
 ## Residuals we accept
 
-Relay membership is still not proved by a signature. The relay binds a
-socket to the member ids it claimed at join time, so a client cannot
-speak as somebody else, but it cannot tell that the id it claimed was
-real. The REST registry can, and the client re-confirms against it
-before it trusts anything, so frame authenticity is unaffected.
+Relay membership is proved at the door, not on every frame. The relay
+checks the socket token when a socket joins a room, and binds the socket
+to the member the token names; it does not check anything on the frames
+themselves, which are opaque to it. A socket that is already in a room
+stays there until it drops, whatever the registry does afterwards. The
+routes that write a member out know this: a silent eviction needs the
+relay to have seen the member gone first, and the room re-seals without
+them. Frame authenticity never depended on the relay: the client
+verifies every signature against the REST registry.
+
+A password change locks the door; it does not clear the room. Members
+who are in when the password changes keep talking, on the key the room
+moved to before the entry key changed. Whoever holds only the old
+password cannot join, and a member who leaves or reconnects has to
+prove the new one. To put somebody out, burn the room, or wait for the
+two-minute grace to write a silent member out. For thirty seconds after
+the change (`KEY_GRACE_MS`) what the old entry key wrapped still opens;
+nothing is sealed with it again.
+
+The edge runs on the stock image's root account. Every capability but
+the one for its two ports is dropped, and it cannot gain privileges,
+so it cannot change a file's owner, switch users, or mount anything.
+An unprivileged edge would be better and was not done: it means
+handing the certificate volume over on every upgrade, and no real
+upgrade was available to try it on.
 
 The room member cap is a soft cap. A coordinated attacker with many IPs
 can still fill a room with real members.
+
+The relay sees no content and, since this round, no names, but it is
+the one component every visitor's traffic crosses, and the checks
+around it were run on one machine. The edge's own flood guard was
+exercised by configuration and by a clean start, not by a flood.
 
 The public key bundle stays a known-plaintext oracle for offline
 password guessing. That is the design: argon2id at 64 MiB is there to
@@ -210,7 +315,7 @@ of chunk frames says which size bucket the file is in. The buckets hide
 the size inside a bucket, not exactly.
 
 The client's memory is bounded, not the protocol's. A room keeps at
-most 500 letters and 32MB of file bytes, and the document holds 60
-letters at a time. The caps are local, so a client that ignores them
-would still hold everything; the wire does not care. See bugs/BUGS.md
-B28.
+most 200 letters and 32MB of file bytes, and the document holds 40
+letters at a time (120 at most, as the reader scrolls back). The caps
+are local, so a client that ignores them would still hold everything;
+the wire does not care. See bugs/BUGS.md B28.

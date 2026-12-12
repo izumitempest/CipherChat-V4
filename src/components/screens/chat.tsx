@@ -39,8 +39,9 @@ const TIME_GAP_MS = 30 * 60 * 1000;
  *  nodes. */
 const WINDOW = 40;
 /** The window never grows past this, no matter how far back the
- *  reader scrolls. Older messages stay in memory (up to MESSAGE_CAP)
- *  but leave the DOM, and their file bytes are dropped. */
+ *  reader scrolls. Older messages stay in memory (up to MESSAGE_CAP,
+ *  file bytes included, under the room's byte budget) but leave the
+ *  DOM. */
 const MAX_WINDOW = WINDOW * 3;
 
 export function ChatScreen({ roomId }: { roomId: string }) {
@@ -63,6 +64,7 @@ function ActiveRoom({ roomId }: { roomId: string }) {
   const navigate = useApp((s) => s.navigate);
   const spendViewOnce = useApp((s) => s.spendViewOnce);
   const burnMessage = useApp((s) => s.burnMessage);
+  const retryMessage = useApp((s) => s.retryMessage);
   const relayOnline = useApp((s) => s.relayOnline);
   const isDesktop = useIsDesktop();
   const session = getSession(roomId);
@@ -132,16 +134,11 @@ function ActiveRoom({ roomId }: { roomId: string }) {
     [groups, windowSize],
   );
   const hiddenAbove = groups.length - visibleGroups.length;
-  // Drop file payloads for messages that have left the visible
-  // window. The message metadata stays (it is part of the 500-letter
-  // cap), but the bytes go: a long-lived room does not hold every
-  // file it has ever received.
-  const visibleIds = new Set(visibleGroups.map((g) => g.message.id));
-  const visibleKey = visibleGroups.map((g) => g.message.id).join(",");
-  const dropNonVisiblePayloads = useApp((s) => s.dropNonVisiblePayloads);
-  useEffect(() => {
-    dropNonVisiblePayloads(roomId, visibleIds);
-  }, [visibleKey, roomId, dropNonVisiblePayloads]);
+  // File bytes are NOT dropped for leaving this window: a letter the
+  // reader scrolled away from and back to would come back without its
+  // file. They leave with their message (a burn, the memory cap) or
+  // with the room's byte budget (store/messages.ts), never with the
+  // scrollbar.
   // The height before the window grows, so the reader's place in the
   // log can be kept when the older lines arrive.
   const growAnchorRef = useRef<number | null>(null);
@@ -436,8 +433,7 @@ function ActiveRoom({ roomId }: { roomId: string }) {
                   groups={visibleGroups.filter((g) => g.message.kind === "system")}
                   onOpenFile={() => {}}
                   onBurnMessage={() => {}}
-                />
-                {solo && isCreator ? (
+                />                {solo && isCreator ? (
                   /* The creator's empty room: the verb is the invite.
                      Behind the copy, the ghost of the drop,
                      the mark the room will carry, waiting. */
@@ -493,6 +489,7 @@ function ActiveRoom({ roomId }: { roomId: string }) {
                 groups={visibleGroups}
                 onOpenFile={(m) => setViewing(m)}
                 onBurnMessage={(m) => void burnMessage(roomId, m.id)}
+                onRetryMessage={(m) => void retryMessage(roomId, m.id)}
                 onReplyMessage={beginReply}
                 onJumpToMessage={jumpToMessage}
               />
@@ -574,12 +571,15 @@ function TimeAwareMessages({
   groups,
   onOpenFile,
   onBurnMessage,
+  onRetryMessage,
   onReplyMessage,
   onJumpToMessage,
 }: {
   groups: ReturnType<typeof useMessageGroups>;
   onOpenFile: (m: MessageView) => void;
   onBurnMessage: (m: MessageView) => void;
+  /** A letter the relay never took: seal it again and send it anew. */
+  onRetryMessage?: (m: MessageView) => void;
   onReplyMessage?: (m: MessageView) => void;
   onJumpToMessage?: (id: string) => void;
 }) {
@@ -602,8 +602,16 @@ function TimeAwareMessages({
           position={position}
           onOpenFile={onOpenFile}
           onBurn={() => onBurnMessage(message)}
+          onRetry={
+            onRetryMessage && message.status === "failed"
+              ? () => onRetryMessage(message)
+              : undefined
+          }
           onReply={
-            onReplyMessage && message.status !== "sending" && message.status !== "burning"
+            onReplyMessage &&
+            message.status !== "sending" &&
+            message.status !== "failed" &&
+            message.status !== "burning"
               ? () => onReplyMessage(message)
               : undefined
           }

@@ -123,7 +123,13 @@ export interface MemberPublic {
   joinedAt?: number;
 }
 
-export type MessageStatus = "sending" | "sent" | "burning";
+/** A letter's journey: "sending" until the relay acks it, then "sent";
+ *  "burning" for the moment between its burn starting and it leaving.
+ *  "failed" means it did not leave: sealing broke, or the relay never
+ *  acked it (it drops frames silently once a member is over its
+ *  budget). A failed letter stays on the slip with a way to try again,
+ *  instead of sitting on "Sending" forever. */
+export type MessageStatus = "sending" | "sent" | "burning" | "failed";
 
 export interface MessageView {
   id: string;

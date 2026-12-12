@@ -183,8 +183,19 @@ export const lifecycleSlice: AppSlice = (set, get) => ({
       ? Array.from(new Set([...current, memberId]))
       : current.filter((id) => id !== memberId);
     saveVerified(roomId, next);
-    set((s) => ({ members: { ...s.members } })); // trigger re-render
+    // The marks are read from localStorage while rendering, so what
+    // the components watch for a change is the roster itself. A fresh
+    // array for THIS room (a shallow copy of the record left every
+    // room's array shared, and nothing re-rendered).
+    set((s) => ({
+      members: {
+        ...s.members,
+        [roomId]: (s.members[roomId] ?? []).map((m) => ({ ...m })),
+      },
+    }));
   },
 
-  isVerified: (roomId, memberId) => loadVerified(roomId).includes(memberId),
+  consumePorchCreate: () => {
+    set({ porchCreate: false });
+  },
 });

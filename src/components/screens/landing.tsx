@@ -33,9 +33,15 @@ export function LandingScreen() {
    * ?create=1 during init (URL cleaned, flag raised), and the
    * landing answers by having the form already out. First render
    * happens after init (the ready gate), so the initial value is
-   * simply the flag: no effect, no cascade. */
+   * simply the flag. The flag lives for one visit, and is put down
+   * the moment it is taken: it used to stay up, and the form sprang
+   * open again on every later return to this screen. */
   const porchCreate = useApp((s) => s.porchCreate);
+  const consumePorchCreate = useApp((s) => s.consumePorchCreate);
   const [createOpen, setCreateOpen] = useState(porchCreate);
+  useEffect(() => {
+    if (porchCreate) consumePorchCreate();
+  }, [porchCreate, consumePorchCreate]);
 
   return (
     <div className="screen-in flex min-h-dvh flex-col">

@@ -74,58 +74,54 @@ export function NoticeStack() {
         >
           <div className="notice-row-inner">
             <div className="mx-auto w-full max-w-[min(560px,calc(100%-16px))] px-2 pt-2">
-              <div
-                role="button"
-                tabIndex={0}
-                aria-label={`Open ${b.roomName || "room"}: new letter from ${b.alias}`}
-                onClick={() => {
-                  navigate("chat", b.roomId);
-                  dismiss(b.key);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
+              {/* Two buttons side by side, not a button inside a
+                  button. The card used to be a role="button" div with
+                  the dismiss button inside it, and a keyboard press of
+                  Space on "Dismiss" was read as Space on the card: it
+                  opened the room instead. */}
+              <div className="notice-card flex w-full items-center rounded-[14px] border border-hairline bg-paper text-left shadow-float">
+                <button
+                  type="button"
+                  aria-label={`Open ${b.roomName || "room"}: new letter from ${b.alias}`}
+                  onClick={() => {
                     navigate("chat", b.roomId);
                     dismiss(b.key);
-                  }
-                }}
-                className="notice-card flex w-full cursor-pointer items-center gap-3 rounded-[14px] border border-hairline bg-paper px-3 py-2.5 text-left shadow-float transition-colors duration-150 hover:bg-wash focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-forest/40 active:scale-[0.99]"
-              >
-                {/* The writer's ink, worn as a fleck. */}
-                <span
-                  aria-hidden
-                  className="flex size-9 shrink-0 items-center justify-center rounded-full border border-hairline bg-side"
-                  style={{ color: `var(--ink-${b.colorIdx})` }}
+                  }}
+                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-[13px] px-3 py-2.5 text-left transition-colors duration-150 hover:bg-wash focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-forest/40 active:scale-[0.99]"
                 >
-                  <InkMark variant="fleck" size={18} />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-baseline gap-1.5">
-                    <span
-                      className="truncate font-serif text-[14px] font-semibold leading-[18px]"
-                      style={{ color: `var(--ink-${b.colorIdx})` }}
-                    >
-                      {b.alias}
+                  {/* The writer's ink, worn as a fleck. */}
+                  <span
+                    aria-hidden
+                    className="flex size-9 shrink-0 items-center justify-center rounded-full border border-hairline bg-side"
+                    style={{ color: `var(--ink-${b.colorIdx})` }}
+                  >
+                    <InkMark variant="fleck" size={18} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-baseline gap-1.5">
+                      <span
+                        className="truncate font-serif text-[14px] font-semibold leading-[18px]"
+                        style={{ color: `var(--ink-${b.colorIdx})` }}
+                      >
+                        {b.alias}
+                      </span>
+                      <span
+                        aria-hidden
+                        className="truncate font-sans text-[11.5px] text-mute"
+                      >
+                        · {b.roomName || "a room"}
+                      </span>
                     </span>
-                    <span
-                      aria-hidden
-                      className="truncate font-sans text-[11.5px] text-mute"
-                    >
-                      · {b.roomName || "a room"}
+                    <span className="mt-0.5 block truncate font-sans text-[12.5px] leading-[17px] text-mute">
+                      {bannerLine(b, pref)}
                     </span>
                   </span>
-                  <span className="mt-0.5 block truncate font-sans text-[12.5px] leading-[17px] text-mute">
-                    {bannerLine(b, pref)}
-                  </span>
-                </span>
+                </button>
                 <button
                   type="button"
                   aria-label="Dismiss"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    dismiss(b.key);
-                  }}
-                  className="flex size-7 shrink-0 items-center justify-center rounded-full text-mute/70 transition-colors duration-150 hover:bg-wash hover:text-charcoal"
+                  onClick={() => dismiss(b.key)}
+                  className="mr-2 flex size-7 shrink-0 items-center justify-center rounded-full text-mute/70 transition-colors duration-150 hover:bg-wash hover:text-charcoal focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-forest/40"
                 >
                   <X className="size-4" aria-hidden />
                 </button>

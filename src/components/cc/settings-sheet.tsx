@@ -97,6 +97,7 @@ export function SettingsSheet({
   const rekeyRoom = useApp((s) => s.rekeyRoom);
   const upgradePasswordRef = useRef<HTMLInputElement>(null);
   const [upgrading, setUpgrading] = useState(false);
+  const [rekeying, setRekeying] = useState(false);
 
   // Re-seed the local fields each time the sheet opens (the
   // render-time adjustment pattern, no effects needed).
@@ -216,10 +217,10 @@ export function SettingsSheet({
                   Room password
                 </p>
                 <p className="t-meta">
-                  Changing the password rotates the room's entry key.
-                  Everyone who needs to keep using the room must re-join
-                  with the new password. Keys already delivered over
-                  ECDH are unaffected.
+                  The new password becomes the room&rsquo;s entry key here, in
+                  this browser, and never leaves it. From then on nobody holding
+                  only the old password can join. Members who are in the room now
+                  keep talking; when they come back later, they need the new one.
                 </p>
                 <Field label="New password" htmlFor="cc-room-password">
                   <PasswordField
@@ -240,21 +241,25 @@ export function SettingsSheet({
                     setChangingPassword(false);
                     if (newPasswordRef.current) newPasswordRef.current.value = "";
                     if (res.ok) {
-                      toast("Entry key rotated", {
+                      toast("Password changed", {
                         description:
-                          "Re-join this room with the new password on any other device.",
+                          "Members in the room keep talking. Anyone who comes back needs the new password.",
                       });
                     } else {
                       toast("The password could not be changed", {
                         description:
                           res.reason === "not-creator"
-                            ? "Only the room's creator can rotate the password."
-                            : "The server did not answer. Try again.",
+                            ? "Only the room's creator can change the password."
+                            : res.reason === "offline"
+                              ? "The room is reconnecting. Try again in a moment."
+                              : res.reason === "no-answer"
+                                ? "The server did not answer. Try again."
+                                : "The server refused the change. Try again.",
                       });
                     }
                   }}
                 >
-                  {changingPassword ? "Rotating" : "Rotate entry key"}
+                  {changingPassword ? "Changing" : "Change password"}
                 </PrimaryAction>
               </div>
             ) : null}
@@ -335,36 +340,35 @@ export function SettingsSheet({
                   Re-key room
                 </p>
                 <p className="t-meta">
-                  Generates a random entry key that no password can
-                  derive, and delivers it to every member. After this,
-                  the old password no longer unlocks the room — members
-                  must re-join with the new key (delivered automatically
-                  while online, or by re-joining with the password if
-                  the room was also upgraded).
+                  Seals the room under a fresh key and hands it to everyone who
+                  is online now, the same re-seal that runs when someone
+                  leaves. The password does not change: a member who was
+                  offline takes the current key when they return.
                 </p>
                 <PrimaryAction
                   full
-                  busy={upgrading}
+                  busy={rekeying}
                   onClick={async () => {
-                    setUpgrading(true);
+                    setRekeying(true);
                     const res = await rekeyRoom(roomId);
-                    setUpgrading(false);
+                    setRekeying(false);
                     if (res.ok) {
-                      toast("Room re-keyed", {
-                        description:
-                          "The entry key is now random; no password can derive it.",
+                      toast("Room re-sealed", {
+                        description: "Everyone online holds the new key.",
                       });
                     } else {
                       toast("The room could not be re-keyed", {
                         description:
                           res.reason === "not-creator"
-                            ? "Only the room's creator can re-key."
-                            : "The server did not answer. Try again.",
+                            ? "Only the room's creator can re-key the room."
+                            : res.reason === "offline"
+                              ? "The room is reconnecting. Try again in a moment."
+                              : "Try again.",
                       });
                     }
                   }}
                 >
-                  {upgrading ? "Re-keying" : "Re-key room"}
+                  {rekeying ? "Re-keying" : "Re-key room"}
                 </PrimaryAction>
               </div>
             ) : null}

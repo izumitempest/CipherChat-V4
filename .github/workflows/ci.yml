@@ -18,9 +18,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Pinned to the version the lockfile and the scripts were written
+      # against. `latest` moved under a release once already.
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.4.5
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -47,6 +49,8 @@ jobs:
         run: bunx tsc --noEmit
 
       - name: Property tests (replay, rotation, padding, KDF, identity, hardening, leave-proof, admission)
+        # The suite brings the real relay up beside the tests (it is
+        # spawned under bun, on its own ports), so bun has to be on PATH.
         run: bun run test
 
       # ---- Dependency audit: two gates, one policy (see AUDIT.md) ----
@@ -96,7 +100,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.4.5
 
       - name: Install dependencies
         run: bun install --frozen-lockfile

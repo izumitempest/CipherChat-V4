@@ -3,7 +3,8 @@
 // the store would not have it, and the first call would be a crash in
 // the room, not a red test.
 //
-// This test walks the state and checks that every action is there.
+// This test walks the state and checks that every action is there,
+// and that the list below and the store name exactly the same actions.
 
 import { describe, expect, it } from "vitest";
 import { useApp } from "@/store/app";
@@ -20,7 +21,9 @@ const ACTIONS = [
   "enterRoom",
   "adjustRoomTtl",
   "closeExpiredRoom",
+  "lockRoom",
   "sendMessage",
+  "retryMessage",
   "emitTyping",
   "spendViewOnce",
   "reactToMessage",
@@ -32,9 +35,13 @@ const ACTIONS = [
   "panicLock",
   "setCoverTraffic",
   "setDefaultTtl",
+  "changePassword",
+  "upgradeRoom",
+  "rekeyRoom",
   "markVerified",
-  "isVerified",
   "refreshMembers",
+  "requestCurrentKey",
+  "consumePorchCreate",
 ] as const;
 
 describe("the store", () => {
@@ -43,6 +50,15 @@ describe("the store", () => {
     for (const name of ACTIONS) {
       expect(typeof state[name], name).toBe("function");
     }
+  });
+
+  it("names no action the list above does not", () => {
+    // The other half of the bargain: an action a slice adds without
+    // coming back to this file is caught here, not in the room.
+    const live = Object.entries(useApp.getState())
+      .filter(([, value]) => typeof value === "function")
+      .map(([key]) => key);
+    expect(live.sort()).toEqual([...ACTIONS].sort());
   });
 
   it("starts empty, with no room in it", () => {
@@ -54,5 +70,22 @@ describe("the store", () => {
     expect(state.members).toEqual({});
     expect(state.typing).toEqual({});
     expect(state.relayOnline).toBe(false);
+    expect(state.relayRooms).toEqual({});
+    expect(state.resealing).toEqual({});
+  });
+
+  it("keeps a letter off the wire when no session is behind the open room", async () => {
+    // activeRoomId with no session under it: the room closed while its
+    // slip stayed open, say. Nothing is sealed, nothing is kept.
+    useApp.setState({ activeRoomId: "NOSUCHROOM", messages: {} });
+    try {
+      await expect(useApp.getState().sendMessage("hello")).resolves.toEqual({
+        ok: false,
+        reason: "offline",
+      });
+      expect(useApp.getState().messages).toEqual({});
+    } finally {
+      useApp.setState({ activeRoomId: null });
+    }
   });
 });

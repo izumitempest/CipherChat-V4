@@ -16,17 +16,19 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   // No "X-Powered-By: Next.js". The framework is not the point.
   poweredByHeader: false,
-  // The static files are served by Next without the middleware in
-  // front of them, so they get their headers here. The Content-Security-
-  // Policy comes from the middleware, which makes a nonce per request.
+  // The static files are served by Next without the proxy in front of
+  // them, so they get their headers here. The Content-Security-Policy
+  // comes from the proxy (src/proxy.ts), which makes a nonce per request.
   async headers() {
     const security = [
       { key: "X-Content-Type-Options", value: "nosniff" },
       { key: "Referrer-Policy", value: "no-referrer" },
       { key: "X-Frame-Options", value: "DENY" },
       {
+        // The microphone is the app's own to ask for (voice notes);
+        // the rest stays shut. Kept in step with src/proxy.ts.
         key: "Permissions-Policy",
-        value: "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+        value: "camera=(), microphone=(self), geolocation=(), payment=(), usb=()",
       },
       { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
       { key: "Cross-Origin-Resource-Policy", value: "same-origin" },

@@ -917,14 +917,17 @@ shadcn so the verb system and the field language stay consistent.
 
 ## 11. Data layer
 
-### The edge, `src/middleware.ts`
+### The edge, `src/proxy.ts`
 
-One middleware makes a nonce per request, puts it on the request and
-the response as `x-nonce`, and builds the Content-Security-Policy from
-it. It also sets nosniff, no-referrer, DENY framing, a permissions
-policy, cross-origin isolation and HSTS in production. The static files
-bypass the middleware, so `next.config.ts` sets the same static headers
-and `deploy/Caddyfile` sets them at the edge.
+One proxy (Next 16's name for what the middleware file was; same
+request in, same response out) makes a nonce per request, puts it on
+the request and the response as `x-nonce`, and builds the
+Content-Security-Policy from it. It also sets nosniff, no-referrer,
+DENY framing, a permissions policy (the camera, geolocation, payment
+and USB closed; the microphone the app's own, for voice notes),
+cross-origin isolation and HSTS in production. The static files bypass
+the proxy, so `next.config.ts` sets the same static headers and
+`deploy/Caddyfile` sets them at the edge.
 
 ### The schema, `prisma/`
 
@@ -932,9 +935,11 @@ The schema lives in `prisma/schema.prisma`, and the history lives in
 `prisma/migrations/`. `0_init` is the baseline, every statement
 `IF NOT EXISTS`, so it can be marked applied against a database that
 the old `prisma db push` flow created. `1_join_proof` adds the join
-verifier column. `deploy/entrypoint-migrate.mjs` backs the database up,
-baselines a database that has tables but no migration history, and
-applies what is pending. The web container waits for it.
+verifier column and `2_rotation_version` the server's rotation
+counter. `deploy/entrypoint-migrate.mjs` backs the database up,
+baselines a database that has tables but no migration history, marks
+as applied the migrations whose columns are already there, and applies
+what is pending. The web container waits for it.
 
 ### `store/`, the orchestrator
 

@@ -182,7 +182,10 @@ if [ ! -f .env ]; then
   else
     die "cannot generate RELAY_INTERNAL_TOKEN (need openssl or python3)"
   fi
-  sed -i "s#^RELAY_INTERNAL_TOKEN=.*#RELAY_INTERNAL_TOKEN=$token#" .env
+  # A backup beside the edit: `sed -i` without one is GNU-only, and
+  # fails on macOS and BSD.
+  sed -i.bak "s#^RELAY_INTERNAL_TOKEN=.*#RELAY_INTERNAL_TOKEN=$token#" .env
+  rm -f .env.bak
   # Plain HTTP on :80 behind the tunnel: Cloudflare's edge owns TLS.
   # Only set a default when CADDY_SITE is not already configured — a
   # trycloudflare quick tunnel needs CADDY_SITE=* (catch-all) because
@@ -233,3 +236,8 @@ echo
 echo "reminder: this hostname is random and dies when the tunnel stops."
 echo "for a stable name: cloudflared tunnel login, then run this script"
 echo "with SHARE_TUNNEL_MODE=named (README and TOR.md cover the story)."
+echo
+echo "note: everyone arrives through the tunnel from this machine's"
+echo "address, so the per-address limits (5 rooms a minute, 30 lookups)"
+echo "are shared by all of your visitors. For a busy room, put"
+echo "RATE_LIMIT_SCALE=20 in deploy/.env and run 'docker compose up -d'."

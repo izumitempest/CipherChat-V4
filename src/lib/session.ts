@@ -40,6 +40,11 @@ export interface RoomSession {
    *  password holder from a link holder, so the roster and the join
    *  ask for it. In memory only, like the password it came from. */
   joinVerifier?: string;
+  /** The room's rotation ledger as the registry last reported it (the
+   *  room's `epoch`): how many departures have re-sealed the room. A
+   *  session on the password-derived key in a room with more than one
+   *  has missed a rotation, and asks for the current key. */
+  serverEpoch?: number;
 }
 
 const sessions = new Map<string, RoomSession>();

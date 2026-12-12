@@ -77,6 +77,21 @@ private-with-Tor mode, and so on. Nothing else changes.
   exactly one address, put the onion hostname in
   `RELAY_ALLOWED_ORIGINS` in `deploy/.env` after the first boot.
 
+## Limits are shared behind the onion
+
+The app's rate limits are per address (5 rooms a minute, 30 room
+lookups, 12 joins), and every onion visitor arrives from the same
+address: the tor container's. Unraised, those would be one budget spent
+by all of your visitors together, and a busy room would throttle
+itself. The onion override therefore sets `RATE_LIMIT_SCALE` to 20 for
+the web service (`docker-compose.onion.yml`), which multiplies every
+per-address limit. Choose another multiplier with `RATE_LIMIT_SCALE` in
+`deploy/.env`. The edge (Caddy) has no per-address limit on the onion
+listener, for the same reason: there is one address.
+
+The relay's own limits are per member, not per address, and are not
+affected.
+
 ## The address is a cryptographic identity
 
 The onion address is a public key. The private half lives on the

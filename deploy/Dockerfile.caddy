@@ -1,0 +1,27 @@
+# CipherChat edge — Caddy with the rate-limit module.
+#
+# The Caddyfile uses the rate_limit directive. That directive is not
+# part of a stock Caddy build: it is a third-party module
+# (github.com/mholt/caddy-ratelimit), and the official caddy:2 image
+# exits on it with "unrecognized directive: rate_limit". So the edge is
+# built here, from the official builder image, with the module pinned
+# to one version.
+#
+# Build context is the REPOSITORY ROOT (the compose files set it); the
+# one thing copied from it is the Caddyfile, to validate it.
+#
+#   docker build -f deploy/Dockerfile.caddy -t cipherchat-caddy .
+
+FROM caddy:2-builder AS builder
+RUN xcaddy build --with github.com/mholt/caddy-ratelimit@v0.1.0
+
+FROM caddy:2 AS runtime
+COPY --from=builder /usr/bin/caddy /usr/bin/caddy
+
+# The image is only finished if the directive is really in the binary,
+# and if the Caddyfile this repository ships parses with it. The build
+# fails here, not in an edge container that restarts forever. (The
+# compose files still mount the Caddyfile over this copy at run time.)
+RUN caddy list-modules | grep -qx http.handlers.rate_limit
+COPY deploy/Caddyfile /etc/caddy/Caddyfile
+RUN caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile

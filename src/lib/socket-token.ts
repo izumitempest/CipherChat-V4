@@ -48,6 +48,14 @@ function toUint8Array(buffer: BufferSource): Uint8Array {
   return new Uint8Array(buffer as unknown as ArrayBuffer);
 }
 
+/** Compare two strings without leaking where they differ. */
+function equalInConstantTime(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 async function hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
   const cryptoKey = await crypto.subtle.importKey(
     "raw",
@@ -84,6 +92,11 @@ export async function verifySocketToken(
   token: string,
   now: number = Date.now(),
 ): Promise<{ roomId: string; memberId: string } | null> {
+  // No secret, no verification. An HMAC keyed with the empty string is
+  // a valid HMAC anybody can compute, so a relay started without
+  // RELAY_INTERNAL_TOKEN must not fall through to it: it verifies
+  // nothing at all.
+  if (!secret || typeof token !== "string") return null;
   try {
     const parts = token.split(".");
     if (parts.length !== 3) return null;
@@ -91,7 +104,10 @@ export async function verifySocketToken(
     const signingInput = toUint8Array(encoder.encode(`${headerB64}.${payloadB64}`));
     const expected = await hmacSha256(toUint8Array(encoder.encode(secret)), signingInput);
     const expectedB64 = base64UrlEncode(expected);
-    if (expectedB64 !== sigB64) return null;
+    // Every character is compared, whatever the first mismatch: a
+    // refusal that stops at the first wrong character would tell a
+    // caller with a clock how much of a forgery was right.
+    if (!equalInConstantTime(expectedB64, sigB64)) return null;
     const payload = JSON.parse(decoder.decode(base64UrlDecode(payloadB64)));
     if (
       typeof payload.roomId !== "string" ||

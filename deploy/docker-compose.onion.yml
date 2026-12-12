@@ -21,6 +21,18 @@
 #   docker compose -f docker-compose.yml -f docker-compose.onion.yml config
 
 services:
+  # Every onion visitor reaches the app from the tor container's
+  # address. The app's limits are per address (5 rooms a minute, 30
+  # lookups, 12 joins), so unraised they would be one budget spent by
+  # everybody at once, and a busy room would throttle itself. Raised by
+  # default for this stack; choose another multiplier with
+  # RATE_LIMIT_SCALE in deploy/.env. The edge (Caddy) has no per-address
+  # limit on the onion listener for the same reason: there is one
+  # address.
+  web:
+    environment:
+      RATE_LIMIT_SCALE: ${RATE_LIMIT_SCALE:-20}
+
   tor:
     # Small, widely documented image: Alpine plus the tor binary.
     # Interface per its published Dockerfile and README (verified from
@@ -52,11 +64,11 @@ services:
     # onion.
 
   caddy:
-    # Scalar override: replaces the official image's default
-    # ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter",
-    # "caddyfile"]. The caddy:2 image has no ENTRYPOINT (verified
-    # against the image source: CMD only), so this list is the complete
-    # command.
+    # Scalar override: replaces the image's default command
+    # (["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter",
+    # "caddyfile"]). The image has no ENTRYPOINT (CMD only), so this
+    # list is the complete command. The image itself is whatever the
+    # base compose builds (Caddy plus the rate_limit module).
     command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.onion", "--adapter", "caddyfile"]
     volumes:
       # Compose merges service volume lists from overrides (append plus

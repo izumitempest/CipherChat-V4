@@ -1,10 +1,15 @@
 // CipherChat crypto. Everything that matters happens in this tab.
 //
-//  Room key:  PBKDF2-SHA256 (750,000 iterations, salted by room + epoch)
-//             → AES-256-GCM. Slow on purpose: encryption takes a
-//             moment. The password never leaves the browser.
-//  Identity:  ECDSA P-256 keypair, generated per device, stored locally.
-//             Every message is signed inside the encrypted payload.
+//  Room key:  a v3 room has an entry key derived from the password
+//             (argon2id, see kdf.ts) and random room keys delivered
+//             pairwise over ECDH and rotated on every departure
+//             (room-protocol.ts). The PBKDF2 derivation below is the
+//             legacy one, for rooms sealed before v2. The password
+//             never leaves the browser.
+//  Identity:  ECDSA P-256, one signing key per room per device, derived
+//             from the device seed (room-identity.ts). Every message is
+//             signed, and the signature is checked before the frame is
+//             shown.
 //  Forgery:   A message whose signature does not verify against the
 //             sender's registered key is rejected with a quiet system line.
 

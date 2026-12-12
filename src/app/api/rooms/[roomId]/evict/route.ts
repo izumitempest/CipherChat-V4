@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { IpRateLimiter, clientIp } from "@/lib/rate-limit";
 import { authorizeEviction, OFFLINE_UNKNOWN } from "@/lib/silent-grace";
+import { verifyEvictProof } from "@/lib/evict-proof";
 import { PRESENCE_BASE } from "@/lib/relay-admin";
 import { readJsonBody } from "@/lib/api-body";
 
@@ -20,11 +21,16 @@ import { readJsonBody } from "@/lib/api-body";
 //     server-to-server, and we FAIL CLOSED without the token or when
 //     it cannot vouch for both the caller (live) and the target
 //     (gone long enough)
+//   - the caller PROVES POSSESSION of its room signing key: the request
+//     carries {memberId, callerId, ts, sig}, and the signature is
+//     checked against the pubkey registered for the caller before
+//     anything else. Two bare member ids used to be enough to ask for
+//     this, and both are server-issued handles a relay observer or an
+//     invite-code holder can learn.
 //
-// An abuser who knows only the roomId gains nothing beyond a
-// nuisance rotation while someone is away. This is the same accepted
-// risk class as an insider nuisance-rotating, and the member simply
-// re-enters with the password afterwards.
+// An abuser who knows only the roomId gains nothing: not a member, no
+// key, no valid proof. A member who forges the request for somebody
+// else's id fails the signature check the same way.
 
 const evictLimiter = new IpRateLimiter({ limit: 30, windowMs: 60_000 });
 
@@ -65,6 +71,8 @@ export async function POST(
   const read = await readJsonBody<{
     memberId?: string; // the silent leaver to write out
     callerId?: string; // the (coordinator) member asking
+    ts?: number; // when the caller signed
+    sig?: string; // the caller's room key over room, caller, target, ts
   }>(request);
   if (!read.ok) {
     if (read.reason === "too-large") {
@@ -73,7 +81,14 @@ export async function POST(
     return NextResponse.json({ error: "invalid-request" }, { status: 400 });
   }
   const body = read.body;
-  if (!body?.memberId || !body?.callerId) {
+  if (
+    !body?.memberId ||
+    !body?.callerId ||
+    typeof body.ts !== "number" ||
+    typeof body.sig !== "string" ||
+    body.sig.length === 0 ||
+    body.sig.length > 512
+  ) {
     return NextResponse.json({ error: "invalid-request" }, { status: 400 });
   }
 
@@ -88,6 +103,28 @@ export async function POST(
     db.member.findFirst({ where: { id: body.callerId, roomId, active: true } }),
     db.member.findFirst({ where: { id: body.memberId, roomId, active: true } }),
   ]);
+
+  // Proof of possession first: it is the caller's own key or nothing,
+  // and it costs one signature check against a call to the relay.
+  if (caller) {
+    let callerPub: unknown = null;
+    try {
+      callerPub = JSON.parse(caller.pubkey);
+    } catch {
+      callerPub = null;
+    }
+    const proofOk = await verifyEvictProof(
+      callerPub,
+      body.sig,
+      roomId,
+      body.callerId,
+      body.memberId,
+      body.ts,
+    );
+    if (!proofOk) {
+      return NextResponse.json({ error: "bad-proof" }, { status: 403 });
+    }
+  }
 
   const snapshot = await fetchPresence(roomId);
   const connected = new Set(snapshot?.connected ?? []);

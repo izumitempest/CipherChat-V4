@@ -7,9 +7,12 @@ import {
   RELAY_FRAME_BURST,
   RELAY_BYTE_RATE,
   RELAY_BYTE_BURST,
+  RELAY_JOIN_RATE,
+  RELAY_JOIN_BURST,
   frameSizeWithinCap,
 } from "../../src/lib/rate-limit";
 import { SocketMembership } from "../../src/lib/relay-binding";
+import { parseJoinRequest, tokenMatchesJoin, isMemberId } from "../../src/lib/relay-join";
 import { verifySocketToken } from "../../src/lib/socket-token";
 
 /** Structured JSON logger for the relay. Each log line is a JSON
@@ -47,6 +50,20 @@ function relayLog(
  *     violation and disconnects the socket (memory-DoS guard)
  *   - a socket may join at most 16 rooms
  *
+ * Authentication (the socket token):
+ *   - a join is only as good as its socket token. The registry mints a
+ *     token for a member who proved the password (POST /socket-token),
+ *     keyed with the secret the relay and the registry share, and the
+ *     relay binds the socket to the member id INSIDE the token.
+ *   - a join with no token, a token that does not verify, or a token
+ *     for another room or another member disconnects the socket. The
+ *     token used to be optional, and a tokenless join with any member
+ *     id was enough to be shown the room's roster and every frame after
+ *     it. It is not optional any more.
+ *   - the relay keeps no identity material. Public keys come from the
+ *     REST registry, which is keyed by pubkey and cannot be poisoned by
+ *     a forged join; the relay only ever names members by id.
+ *
  * Silent-departure grace (Task 21.1):
  *   - when a member's LAST socket drops we stamp wentOfflineAt, so
  *     the presence snapshot can tell the REST layer not just WHO is
@@ -62,9 +79,43 @@ function relayLog(
 
 const MAX_ROOMS_PER_SOCKET = 16;
 /** members the relay will hold for one room. The app's own cap is
- *  far lower (eight), but the relay does not know that and must not
+ *  lower (twelve), but the relay does not know that and must not
  *  let a socket plant thousands of member ids in one room. */
 const MAX_MEMBERS_PER_ROOM = 64;
+
+/** The shared secret behind every socket token and behind the internal
+ *  port. Empty means none was configured: every join is refused and the
+ *  internal port answers 403 to everything (fail closed, never
+ *  "verify with an empty key"). */
+const INTERNAL_TOKEN = process.env.RELAY_INTERNAL_TOKEN ?? "";
+
+/** How long a rate bucket outlives its last use. It has to outlive a
+ *  reconnect, or dropping and reopening the socket would hand a member
+ *  a fresh budget; it must not be forever, or every member who ever
+ *  passed through leaves a permanent entry. */
+const BUCKET_IDLE_MS = 10 * 60_000;
+/** How long the relay remembers that a member went offline. The
+ *  eviction floor is a minute; a day is far past any grace clock that
+ *  will still be consulted, and without a horizon a room nobody
+ *  terminates keeps one entry per silent departure forever. */
+const OFFLINE_MEMORY_MS = 24 * 60 * 60_000;
+
+/** Warn lines a stranger can provoke (refused joins, ignored burns) are
+ *  reported once per window with a count, not one line each: a loop of
+ *  bad tokens must not be able to fill the log. */
+const REPORT_WINDOW_MS = 10_000;
+const reported = new Map<string, { count: number; at: number }>();
+function reportThrottled(key: string, msg: string, fields: Record<string, unknown>): void {
+  const t = Date.now();
+  const seen = reported.get(key) ?? { count: 0, at: 0 };
+  seen.count += 1;
+  if (t - seen.at < REPORT_WINDOW_MS) {
+    reported.set(key, seen);
+    return;
+  }
+  reported.set(key, { count: 0, at: t });
+  relayLog("warn", msg, { ...fields, sinceLastLine: seen.count });
+}
 
 /**
  * Who may open a socket.
@@ -130,29 +181,27 @@ const io = new Server(httpServer, {
   maxHttpBufferSize: 1_000_000, // frame-size cap is enforced per message below
 });
 
-interface MemberInfo {
-  memberId: string;
-  alias: string;
-  colorIdx: number;
-  pubkey?: unknown; // signing key (JWK) so others can verify messages
-  ecdhPub?: string; // session ECDH public key (raw b64) for key delivery
-}
+// roomId -> (memberId -> socket ids). The relay names members by id
+// and nothing else: no keys, no aliases. Everything a client needs to
+// decide who somebody is comes from the REST registry.
+const rooms = new Map<string, Map<string, Set<string>>>();
 
-// roomId -> (memberId -> { info, sockets:Set<socketId> })
-const rooms = new Map<string, Map<string, { info: MemberInfo; sockets: Set<string> }>>();
+interface MemberBuckets {
+  frames: TokenBucket;
+  bytes: TokenBucket;
+  /** when a bucket in this map was last used, for the idle sweep */
+  touched: number;
+}
 
 // Per-member rate buckets, keyed by "roomId:memberId". A member with
 // multiple sockets shares one budget instead of one per socket.
-const memberBuckets = new Map<string, { frames: TokenBucket; bytes: TokenBucket }>();
+const memberBuckets = new Map<string, MemberBuckets>();
 
 function memberBucketKey(roomId: string, memberId: string): string {
   return `${roomId}:${memberId}`;
 }
 
-function getOrCreateMemberBuckets(roomId: string, memberId: string): {
-  frames: TokenBucket;
-  bytes: TokenBucket;
-} {
+function getOrCreateMemberBuckets(roomId: string, memberId: string): MemberBuckets {
   const key = memberBucketKey(roomId, memberId);
   let b = memberBuckets.get(key);
   if (!b) {
@@ -165,6 +214,7 @@ function getOrCreateMemberBuckets(roomId: string, memberId: string): {
         ratePerSec: RELAY_BYTE_RATE,
         capacity: RELAY_BYTE_BURST,
       }),
+      touched: Date.now(),
     };
     memberBuckets.set(key, b);
   }
@@ -180,17 +230,18 @@ function presenceKey(roomId: string, memberId: string) {
   return `${roomId}:${memberId}`;
 }
 
+/** The members of a room, as the relay knows them: ids, nothing more. */
 function roomMembers(roomId: string) {
   const room = rooms.get(roomId);
   if (!room) return [];
-  return Array.from(room.values()).map(({ info }) => ({ ...info, connected: true }));
+  return Array.from(room.keys()).map((memberId) => ({ memberId }));
 }
 
 function memberSockets(roomId: string, exceptSocketId?: string): Socket[] {
   const room = rooms.get(roomId);
   if (!room) return [];
   const out: Socket[] = [];
-  for (const { sockets } of room.values()) {
+  for (const sockets of room.values()) {
     for (const sid of sockets) {
       if (sid !== exceptSocketId) {
         const s = io.sockets.sockets.get(sid);
@@ -203,24 +254,32 @@ function memberSockets(roomId: string, exceptSocketId?: string): Socket[] {
 
 io.on("connection", (socket) => {
   relayLog("info", "socket connected", { socketId: socket.id });
-  // socket.id -> list of { roomId, memberId } this socket joined
-  const joined = new Set<string>();
-  // The member ids this socket claimed, per room. The relay takes the
-  // member id from the JOIN and keeps it; every later event uses the
-  // bound id, never one the client types. A client used to be able to
-  // announce that somebody else left, or speak as somebody else.
+  // The member ids this socket holds, one per room, taken from the
+  // socket token at JOIN and kept for the life of the socket. Every
+  // later event speaks for the bound id, never for one the client
+  // types. A client used to be able to announce that somebody else
+  // left, or speak as somebody else.
   const bound = new SocketMembership();
   // This socket's per-room-member buckets: roomId -> {frames, bytes}.
   // All of a member's sockets share one budget, so a member with many
   // sockets cannot multiply their frame or byte rate.
-  const socketMemberBuckets = new Map<
-    string,
-    { frames: TokenBucket; bytes: TokenBucket }
-  >();
+  const socketMemberBuckets = new Map<string, MemberBuckets>();
+  // Join attempts: a burst that clears a full set of rooms on
+  // reconnect, then a slow drip.
+  const joinBucket = new TokenBucket({
+    ratePerSec: RELAY_JOIN_RATE,
+    capacity: RELAY_JOIN_BURST,
+  });
+
+  /** The member id this socket holds for a room, or null when it has
+   *  not joined that room. */
+  function memberIdFor(roomId: string): string | null {
+    return bound.memberIdFor(roomId);
+  }
 
   /** The rate buckets for the member this socket holds in a room.
-   *  Looked up (or created) when the socket joins the room. */
-  function memberBucketsFor(roomId: string): { frames: TokenBucket; bytes: TokenBucket } | null {
+   *  Looked up (or created) the first time the socket spends there. */
+  function memberBucketsFor(roomId: string): MemberBuckets | null {
     const memberId = memberIdFor(roomId);
     if (!memberId) return null;
     let b = socketMemberBuckets.get(roomId);
@@ -228,6 +287,7 @@ io.on("connection", (socket) => {
       b = getOrCreateMemberBuckets(roomId, memberId);
       socketMemberBuckets.set(roomId, b);
     }
+    b.touched = Date.now();
     return b;
   }
 
@@ -243,12 +303,6 @@ io.on("connection", (socket) => {
   function bytesAllowed(roomId: string, size: number): boolean {
     const b = memberBucketsFor(roomId);
     return b ? b.bytes.tryTake(size) : false;
-  }
-
-  /** The member id this socket holds for a room, or null when it has
-   *  not joined that room. */
-  function memberIdFor(roomId: string): string | null {
-    return bound.memberIdFor(roomId);
   }
 
   /** Enforce the hard size cap. Violations disconnect the socket.
@@ -268,118 +322,81 @@ io.on("connection", (socket) => {
     return frameSize(data) !== null;
   }
 
-  socket.on(
-    "room:join",
-    async (data: {
-      roomId: string;
-      memberId: string;
-      alias: string;
-      colorIdx: number;
-      pubkey?: unknown;
-      ecdhPub?: string;
-      rejoined?: boolean;
-      socketToken?: string;
-    }) => {
-      if (!data?.roomId || !data?.memberId || typeof data.alias !== "string") return;
-      if (!withinSizeCap(data)) {
-        socket.disconnect(true);
+  socket.on("room:join", async (data: unknown) => {
+    if (!withinSizeCap(data)) {
+      socket.disconnect(true);
+      return;
+    }
+    // Join churn is rate-limited like everything else a socket sends:
+    // every join broadcasts to the room, and every one of those
+    // broadcasts makes the clients refresh their roster from REST.
+    if (!joinBucket.tryTake()) return;
+    const join = parseJoinRequest(data);
+    // The token is the whole of the authentication. The registry mints
+    // one for a member who proved the password, and it names the room
+    // and the member; the join has to claim exactly those two. Anything
+    // else is not a member arriving, and the socket is closed rather
+    // than left to try again on the same connection.
+    const token = join ? await verifySocketToken(INTERNAL_TOKEN, join.socketToken) : null;
+    if (socket.disconnected) return;
+    if (!join || !token || !tokenMatchesJoin(token, join)) {
+      reportThrottled("join", "joins refused: no token, a token that does not verify, or a token for another room or member", {
+        socketId: socket.id,
+      });
+      socket.disconnect(true);
+      return;
+    }
+    const { roomId } = join;
+    const memberId = token.memberId;
+    // A socket holds ONE member per room. It cannot swap ids inside a
+    // room it already holds, and it holds at most MAX_ROOMS_PER_SOCKET.
+    const held = memberIdFor(roomId);
+    if (held !== null && held !== memberId) return;
+    if (held === null && bound.size >= MAX_ROOMS_PER_SOCKET) return;
+
+    let room = rooms.get(roomId);
+    if (!room) {
+      room = new Map();
+      rooms.set(roomId, room);
+    }
+    let sockets = room.get(memberId);
+    const isNewMember = !sockets;
+    if (!sockets) {
+      if (room.size >= MAX_MEMBERS_PER_ROOM) {
+        // The relay's room map is memory. A member id must not be able
+        // to grow it without bound: the room keeps the members it has,
+        // and the new one is refused.
+        relayLog("warn", "room at member cap, join refused", { roomId });
         return;
       }
-      // Verify the socket token if present. The relay's shared secret
-      // (RELAY_INTERNAL_TOKEN) is used to verify tokens issued by the
-      // registry. A valid token proves the client is a password holder
-      // and binds the socket to the member id inside the token.
-      let boundMemberId = data.memberId;
-      if (data.socketToken) {
-        const payload = await verifySocketToken(
-          process.env.RELAY_INTERNAL_TOKEN ?? "",
-          data.socketToken,
-        );
-        if (!payload || payload.roomId !== data.roomId) {
-          relayLog("warn", "invalid socket token, refusing join", {
-            socketId: socket.id,
-            roomId: data.roomId,
-          });
-          socket.disconnect(true);
-          return;
-        }
-        boundMemberId = payload.memberId;
-      }
-      if (
-        joined.size >= MAX_ROOMS_PER_SOCKET &&
-        !joined.has(`${data.roomId}:${boundMemberId}`)
-      ) {
-        return; // room spam, silently ignored
-      }
-      const { roomId, alias, colorIdx } = data;
-      let room = rooms.get(roomId);
-      if (!room) {
-        room = new Map();
-        rooms.set(roomId, room);
-      }
-      let entry = room.get(boundMemberId);
-      const isNewMember = !entry;
-      if (!entry) {
-        if (room.size >= MAX_MEMBERS_PER_ROOM) {
-          // The relay's room map is memory. A socket that joins with
-          // fresh member ids must not be able to grow it without
-          // bound. The room keeps its members; the new one is refused.
-          relayLog("warn", "room at member cap, join refused", { roomId });
-          return;
-        }
-        entry = {
-          info: {
-            memberId: boundMemberId,
-            alias,
-            colorIdx: colorIdx ?? 0,
-            pubkey: data.pubkey,
-            ecdhPub: data.ecdhPub,
-          },
-          sockets: new Set(),
-        };
-        room.set(boundMemberId, entry);
-      } else {
-        // A re-join refreshes the alias (it may have been refined) but
-        // NEVER the identity keys: identity (pubkey, ECDH) flows from
-        // the REST registry, which is keyed by pubkey and cannot be
-        // overwritten by a forged join. Allowing the socket path to
-        // rewrite them here once let any connection that quoted a
-        // memberId replace that member's keys in relay broadcasts.
-        //
-        // The alias is the relay's own copy of what the client said.
-        // The REST roster is the authority, and the client cannot
-        // change the alias there any more (it is derived from the
-        // public key), so this value only has to agree with it.
-        entry.info.alias = alias;
-        entry.info.colorIdx = colorIdx ?? entry.info.colorIdx;
-      }
-      entry.sockets.add(socket.id);
-      joined.add(`${roomId}:${boundMemberId}`);
-      bound.join(roomId, boundMemberId);
-      socket.join(`room:${roomId}`);
-      wentOfflineAt.delete(presenceKey(roomId, boundMemberId)); // they came back
+      sockets = new Set();
+      room.set(memberId, sockets);
+    }
+    sockets.add(socket.id);
+    bound.join(roomId, memberId);
+    socket.join(`room:${roomId}`);
+    wentOfflineAt.delete(presenceKey(roomId, memberId)); // they came back
 
-      socket.emit("room:state", { roomId, members: roomMembers(roomId) });
-      if (isNewMember) {
-        for (const s of memberSockets(roomId, socket.id)) {
-          s.emit("member:joined", { roomId, member: entry.info, rejoined: !!data.rejoined });
-        }
-      } else {
-        for (const s of memberSockets(roomId, socket.id)) {
-          s.emit("member:presence", { roomId, memberId: boundMemberId, connected: true });
-        }
+    socket.emit("room:state", { roomId, members: roomMembers(roomId) });
+    if (isNewMember) {
+      for (const s of memberSockets(roomId, socket.id)) {
+        s.emit("member:joined", { roomId, memberId, rejoined: join.rejoined });
       }
-      relayLog("info", `${alias} ${isNewMember ? "joined" : "re-joined"} room`, {
-        roomId,
-        memberId: boundMemberId.slice(-6),
-        alias,
-        isNewMember,
-      });
-    },
-  );
+    } else {
+      for (const s of memberSockets(roomId, socket.id)) {
+        s.emit("member:presence", { roomId, memberId, connected: true });
+      }
+    }
+    relayLog("info", `${isNewMember ? "joined" : "re-joined"} room`, {
+      roomId,
+      memberId: memberId.slice(-6),
+      isNewMember,
+    });
+  });
 
-  socket.on("message:send", (data: { roomId: string; envelope: unknown }) => {
-    if (!data?.roomId || !data?.envelope) return;
+  socket.on("message:send", (data: { roomId?: unknown; envelope?: unknown }) => {
+    const roomId = typeof data?.roomId === "string" ? data.roomId : "";
+    if (!roomId || !data.envelope) return;
     const size = frameSize(data);
     if (size === null) {
       // Protocol violation: hard disconnect (memory-DoS guard).
@@ -389,122 +406,72 @@ io.on("connection", (socket) => {
     }
     // The sender has to be in the room. A socket that never joined
     // used to be able to push frames into any room it knew the id of.
-    if (!memberIdFor(data.roomId)) return;
-    if (!frameAllowed(data.roomId)) return; // over the member's budget, dropped
-    if (!bytesAllowed(data.roomId, size)) return; // over the member's byte budget, dropped
+    if (!memberIdFor(roomId)) return;
+    if (!frameAllowed(roomId)) return; // over the member's budget, dropped
+    if (!bytesAllowed(roomId, size)) return; // over the member's byte budget, dropped
     const envelope = data.envelope as { id?: string };
-    for (const s of memberSockets(data.roomId, socket.id)) {
-      s.emit("message:new", { roomId: data.roomId, envelope: data.envelope });
+    for (const s of memberSockets(roomId, socket.id)) {
+      s.emit("message:new", { roomId, envelope: data.envelope });
     }
-    socket.emit("message:ack", { id: envelope?.id, roomId: data.roomId });
+    socket.emit("message:ack", { id: envelope?.id, roomId });
   });
 
-  socket.on("message:spent", (data: { roomId: string; messageId: string }) => {
-    if (!data?.roomId || !data?.messageId) return;
-    if (!memberIdFor(data.roomId)) return;
-    if (!frameAllowed(data.roomId)) return;
-    for (const s of memberSockets(data.roomId, socket.id)) {
-      s.emit("message:spent", { roomId: data.roomId, messageId: data.messageId });
-    }
-  });
-
-  // Early burn: the author burns their own message before it expires.
-  // The sig is checked by receivers against the author's registered key.
-  // The relay only forwards frames and cannot forge one.
-  socket.on(
-    "message:burn",
-    (data: { roomId: string; messageId: string; senderId?: string; sig?: string }) => {
-      if (!data?.roomId || !data?.messageId) return;
-      if (!memberIdFor(data.roomId)) return;
-      if (!frameAllowed(data.roomId)) return;
-      for (const s of memberSockets(data.roomId, socket.id)) {
-        s.emit("message:burn", {
-          roomId: data.roomId,
-          messageId: data.messageId,
-          senderId: data.senderId,
-          sig: data.sig,
-        });
-      }
-    },
-  );
-
-  // Typing notice: "someone is writing", transient, never stored.
-  // (Protocol v2 clients send typing as ordinary encrypted frames; this
-  // handler remains for pre-upgrade clients.)
-  socket.on(
-    "member:typing",
-    (data: { roomId: string; memberId: string; alias: string }) => {
-      if (!data?.roomId || !data?.memberId) return;
-      // The member id and the alias come from the relay's own record
-      // of this socket, not from the client. A client used to be able
-      // to type under somebody else's name.
-      const memberId = memberIdFor(data.roomId);
-      if (!memberId) return;
-      if (!frameAllowed(data.roomId)) return;
-      const room = rooms.get(data.roomId);
-      const known = room?.get(memberId)?.info;
-      for (const s of memberSockets(data.roomId, socket.id)) {
-        s.emit("member:typing", {
-          roomId: data.roomId,
-          memberId,
-          alias: known?.alias ?? data.alias,
-        });
-      }
-    },
-  );
+  // Everything that used to travel as its own plaintext event (typing
+  // whispers, spent notices, early burns) rides the encrypted frames
+  // now, and has for the whole v3 protocol. Those handlers were
+  // unauthenticated side doors into a member's name and into view-once
+  // files, so they are gone rather than kept "for older clients": an
+  // older client cannot read a v3 room in the first place.
 
   // A member stuck on an old key version asks for delivery. Members
   // answer with ECDH-wrapped offers; the relay still sees nothing.
-  socket.on("key:request", (data: { roomId: string; from?: string }) => {
-    if (!data?.roomId) return;
-    const from = memberIdFor(data.roomId);
+  socket.on("key:request", (data: { roomId?: unknown }) => {
+    const roomId = typeof data?.roomId === "string" ? data.roomId : "";
+    if (!roomId) return;
+    const from = memberIdFor(roomId);
     if (!from) return;
-    if (!frameAllowed(data.roomId)) return;
-    for (const s of memberSockets(data.roomId, socket.id)) {
-      s.emit("key:request", { roomId: data.roomId, from });
+    if (!frameAllowed(roomId)) return;
+    for (const s of memberSockets(roomId, socket.id)) {
+      s.emit("key:request", { roomId, from });
     }
   });
 
-  socket.on("member:leave", (data: { roomId: string; memberId: string; alias: string }) => {
-    if (!data?.roomId || !data?.memberId) return;
+  socket.on("member:leave", (data: { roomId?: unknown }) => {
+    const roomId = typeof data?.roomId === "string" ? data.roomId : "";
+    if (!roomId) return;
     // The member id is the one this socket holds for the room. A
     // client used to be able to announce that somebody else left,
     // which moved a live member's presence clock.
-    const memberId = memberIdFor(data.roomId);
+    const memberId = memberIdFor(roomId);
     if (!memberId) return;
-    if (!frameAllowed(data.roomId)) return; // unauthenticated event, at least rate-limit it
-    const room = rooms.get(data.roomId);
-    const known = room?.get(memberId)?.info;
-    for (const s of memberSockets(data.roomId, socket.id)) {
-      s.emit("member:left", { roomId: data.roomId, memberId, alias: known?.alias ?? data.alias });
+    if (!frameAllowed(roomId)) return; // at least rate-limit the churn
+    for (const s of memberSockets(roomId, socket.id)) {
+      s.emit("member:left", { roomId, memberId });
     }
-    socket.leave(`room:${data.roomId}`);
-    removeFromRoom(data.roomId, memberId, socket.id);
-    bound.leave(data.roomId);
+    socket.leave(`room:${roomId}`);
+    removeFromRoom(roomId, memberId, socket.id);
+    bound.leave(roomId);
     // A clean leave is not a silent one, so no grace clock starts.
-    wentOfflineAt.delete(presenceKey(data.roomId, memberId));
+    wentOfflineAt.delete(presenceKey(roomId, memberId));
   });
 
   // The coordinator's announcement that a silent leaver was evicted
-  // server-side (REST-confirmed before it ever got here). Receivers
-  // re-confirm against the registry before evicting/rotating. The
-  // relay only forwards frames and is not an authority.
-  socket.on(
-    "member:expired",
-    (data: { roomId: string; memberId: string; alias: string }) => {
-      if (!data?.roomId || !data?.memberId) return;
-      // Same rule as the leave: the relay speaks for the member the
-      // socket holds, not for the id the client typed.
-      const memberId = memberIdFor(data.roomId);
-      if (!memberId) return;
-      if (!frameAllowed(data.roomId)) return;
-      const room = rooms.get(data.roomId);
-      const known = room?.get(memberId)?.info;
-      for (const s of memberSockets(data.roomId, socket.id)) {
-        s.emit("member:expired", { roomId: data.roomId, memberId, alias: known?.alias ?? data.alias });
-      }
-    },
-  );
+  // server-side (REST-confirmed before it ever got here). The member
+  // the event names is the TARGET, taken from the request; the member
+  // asking is the one this socket holds. Receivers re-confirm the
+  // target against the registry before evicting or rotating. The relay
+  // only forwards and is not an authority.
+  socket.on("member:expired", (data: { roomId?: unknown; memberId?: unknown }) => {
+    const roomId = typeof data?.roomId === "string" ? data.roomId : "";
+    if (!roomId) return;
+    const callerId = memberIdFor(roomId);
+    if (!callerId) return;
+    if (!isMemberId(data.memberId)) return;
+    if (!frameAllowed(roomId)) return;
+    for (const s of memberSockets(roomId, socket.id)) {
+      s.emit("member:expired", { roomId, memberId: data.memberId, callerId });
+    }
+  });
 
   // Room termination is NOT a client-facing event. The old handler
   // broadcast "room:burned" and deleted relay room state on any
@@ -514,17 +481,17 @@ io.on("connection", (socket) => {
   // lives server-side now: REST /burn (creator token) calls the
   // token-guarded /terminate/:roomId below,
   // which is the ONLY thing that emits "room:burned".
-  socket.on("room:burn", (data: { roomId?: string }) => {
-    relayLog("warn", "ignored unauthenticated room:burn", {
+  socket.on("room:burn", (data: { roomId?: unknown }) => {
+    reportThrottled("burn", "ignored unauthenticated room:burn", {
       socketId: socket.id,
-      roomId: data?.roomId ?? "?",
     });
+    void data;
   });
 
   socket.on("disconnect", () => {
     relayLog("info", "socket disconnected", { socketId: socket.id });
-    for (const key of joined) {
-      const [roomId, memberId] = key.split(":");
+    for (const roomId of bound.rooms()) {
+      const memberId = bound.leave(roomId) as string;
       const stillConnected = removeFromRoom(roomId, memberId, socket.id);
       if (!stillConnected) {
         // Silent departure: start the grace clock the /evict route
@@ -545,19 +512,42 @@ io.on("connection", (socket) => {
 function removeFromRoom(roomId: string, memberId: string, socketId: string): boolean {
   const room = rooms.get(roomId);
   if (!room) return false;
-  const entry = room.get(memberId);
-  if (!entry) return false;
-  entry.sockets.delete(socketId);
-  if (entry.sockets.size === 0) {
+  const sockets = room.get(memberId);
+  if (!sockets) return false;
+  sockets.delete(socketId);
+  if (sockets.size === 0) {
     room.delete(memberId);
   }
   if (room.size === 0) rooms.delete(roomId);
   return room.has(memberId);
 }
 
-const PORT = 3003;
+// The idle sweep. Two maps grow with use and have no natural end of
+// their own: the rate buckets (one per room-member that ever sent a
+// frame) and the offline stamps (one per silent departure). Once a
+// minute, everything past its horizon goes.
+setInterval(() => {
+  const t = Date.now();
+  for (const [key, b] of memberBuckets) {
+    if (t - b.touched > BUCKET_IDLE_MS) memberBuckets.delete(key);
+  }
+  for (const [key, at] of wentOfflineAt) {
+    if (t - at > OFFLINE_MEMORY_MS) wentOfflineAt.delete(key);
+  }
+}, 60_000).unref();
+
+/** The ports are fixed in deployment (compose publishes these two).
+ *  Overridable for one reason: so a test can bring a relay up beside
+ *  whatever else is running on this machine. */
+const PORT = Number(process.env.RELAY_PORT) || 3003;
 httpServer.listen(PORT, () => {
-  relayLog("info", "CipherChat blind relay listening", { port: PORT });
+  relayLog("info", "CipherChat blind relay listening", {
+    port: PORT,
+    tokenArmed: !!INTERNAL_TOKEN,
+  });
+  if (!INTERNAL_TOKEN) {
+    relayLog("error", "RELAY_INTERNAL_TOKEN is not set: every join will be refused");
+  }
 });
 
 /* ------------------------------------------------------------------ *
@@ -567,8 +557,7 @@ httpServer.listen(PORT, () => {
  * API tier can ask. Failures on this port never affect message relay.
  * ------------------------------------------------------------------ */
 
-const INTERNAL_PORT = 3004;
-const INTERNAL_TOKEN = process.env.RELAY_INTERNAL_TOKEN ?? "";
+const INTERNAL_PORT = Number(process.env.RELAY_INTERNAL_PORT) || 3004;
 
 /** Auth for the internal ports. Refuses EVERYTHING when the token is
  *  unset (an empty header value must never match an unset token — the
@@ -586,8 +575,13 @@ function terminateRoom(roomId: string) {
     s.emit("room:burned", { roomId });
   }
   rooms.delete(roomId);
+  const prefix = `${roomId}:`;
   for (const key of [...wentOfflineAt.keys()]) {
-    if (key.startsWith(`${roomId}:`)) wentOfflineAt.delete(key);
+    if (key.startsWith(prefix)) wentOfflineAt.delete(key);
+  }
+  // The room is over; its members have nowhere left to spend a budget.
+  for (const key of [...memberBuckets.keys()]) {
+    if (key.startsWith(prefix)) memberBuckets.delete(key);
   }
   relayLog("info", "room terminated", { roomId });
 }
@@ -628,9 +622,9 @@ createServer((req, res) => {
   const room = rooms.get(roomId);
   const connected = room ? Array.from(room.keys()) : [];
   const offlineSince: Record<string, number> = {};
+  const prefix = `${roomId}:`;
   for (const [key, ts] of wentOfflineAt) {
-    const sep = key.indexOf(":");
-    if (key.slice(0, sep) === roomId) offlineSince[key.slice(sep + 1)] = ts;
+    if (key.startsWith(prefix)) offlineSince[key.slice(prefix.length)] = ts;
   }
   res.writeHead(200, { "content-type": "application/json" });
   res.end(JSON.stringify({ roomId, connected, offlineSince }));

@@ -106,9 +106,13 @@ Read this part. These are the main limitations.
 - **Insiders can sabotage.** A member can always publish the room key
   out-of-band or push nuisance rotations. Group E2EE keeps outsiders
   out; it cannot police participants.
-- **The password cannot be changed** for the room's lifetime. Password
-  knowledge is permanent. That is why rotation keys are random
-  and password-independent.
+- **A password change locks the door, it does not clear the room.** The
+  room's creator can change the password; the new one is derived in the
+  creator's browser and never sent. Members who are in the room keep
+  talking to each other. Whoever holds only the old password can no
+  longer join, and a member who leaves, or loses their connection, needs
+  the new one to come back. A member who is in the room stays in it
+  until then. To remove someone for good, burn the room.
 - **Endpoint compromise.** Malware, XSS, or physical access to your
   device reads everything. No browser app can prevent that.
 - **Not a nation-state adversary.** If your opponent is one, use Signal

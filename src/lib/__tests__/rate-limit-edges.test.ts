@@ -15,7 +15,7 @@
 //   - does the per-IP window slide, and does it forget dead keys?
 //   - is the client IP the rightmost hop and not theleftmost?
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
 import {
   FRAME_SIZE_CAP_BYTES,
   MEMBER_JOIN_PER_MIN,
@@ -23,12 +23,15 @@ import {
   RELAY_BYTE_RATE,
   RELAY_FRAME_BURST,
   RELAY_FRAME_RATE,
+  RELAY_JOIN_BURST,
+  RELAY_JOIN_RATE,
   ROOM_CREATE_PER_MIN,
   ROOM_INFO_PER_MIN,
   IpRateLimiter,
   TokenBucket,
   clientIp,
   frameSizeWithinCap,
+  rateLimitScale,
 } from "@/lib/rate-limit";
 
 /** A clock the test moves by hand. */
@@ -170,7 +173,48 @@ describe("the per-IP limiter", () => {
     expect(RELAY_FRAME_RATE).toBe(20);
     expect(RELAY_BYTE_RATE).toBe(1024 * 1024);
     expect(RELAY_BYTE_BURST).toBe(8 * 1024 * 1024);
+    expect(RELAY_JOIN_RATE).toBe(2);
+    expect(RELAY_JOIN_BURST).toBe(20);
     expect(FRAME_SIZE_CAP_BYTES).toBe(131_072);
+  });
+});
+
+describe("RATE_LIMIT_SCALE", () => {
+  // For a deployment where many people share one visible address (an
+  // onion gateway, a shared tunnel): every per-IP budget is multiplied.
+  const saved = process.env.RATE_LIMIT_SCALE;
+  afterEach(() => {
+    if (saved === undefined) delete process.env.RATE_LIMIT_SCALE;
+    else process.env.RATE_LIMIT_SCALE = saved;
+  });
+
+  function budgetFor(scale: string | undefined): number {
+    if (scale === undefined) delete process.env.RATE_LIMIT_SCALE;
+    else process.env.RATE_LIMIT_SCALE = scale;
+    const c = clock();
+    const limiter = new IpRateLimiter({ limit: 5, windowMs: 60_000 }, c.now);
+    let allowed = 0;
+    while (limiter.allow("a") && allowed < 1_000) allowed += 1;
+    return allowed;
+  }
+
+  it("multiplies every per-IP budget", () => {
+    expect(budgetFor("4")).toBe(20);
+    expect(budgetFor("2.5")).toBe(13); // rounded up, never down
+  });
+
+  it("is 1 when unset", () => {
+    expect(budgetFor(undefined)).toBe(5);
+    expect(rateLimitScale()).toBe(1);
+  });
+
+  it("ignores anything that would loosen the limits by a fraction or switch them off", () => {
+    // Below 1, not a number, or junk: the limits stay exactly as they are.
+    expect(budgetFor("0")).toBe(5);
+    expect(budgetFor("0.5")).toBe(5);
+    expect(budgetFor("-3")).toBe(5);
+    expect(budgetFor("lots")).toBe(5);
+    expect(budgetFor("")).toBe(5);
   });
 });
 

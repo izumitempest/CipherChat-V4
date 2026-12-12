@@ -546,6 +546,304 @@ there is also no axe gate anywhere, though axe is available transitively.
 
 ---
 
+## The hardening round, December 2026
+
+The bugs above were found by reading. These were found by running: the
+production stack built as images (web, relay, migrate, edge) and brought
+up behind its own Caddy, with the Playwright suites pointed at it. That
+is why the first four are here. Every one of them was invisible to the
+checks the repo had: the unit suites never open a page, and the E2E job
+never reached one (B50).
+
+Every entry below was fixed in the same round. `bugs/FIXES.md` section
+17 says how, and what the check for each one was.
+
+### B46. a production build could not make or enter a room
+
+`buildCsp` in `src/lib/csp.ts` writes `script-src 'self' 'nonce-…'`
+and, in production, nothing else in that directive. The password is
+stretched by argon2id through `hash-wasm`, which compiles WebAssembly,
+and a browser refuses to compile WebAssembly under a policy that names
+neither `'wasm-unsafe-eval'` nor `'unsafe-eval'`.
+
+So in every build since the nonce policy landed (`54a3d6c`), creating a
+room and joining one both failed, and the sheet said "The room could not
+be created. Check your connection and try again." That message is a
+lie about the connection: the create request had already come back 201.
+
+development never showed it. The dev half of the same string carries
+`'unsafe-eval'`, which covers WebAssembly as well as eval.
+
+the browser said so the whole time, in its console, twice per attempt:
+`wasm-eval` blocked, from the chunk that holds the kdf. Nobody was
+reading the console under a production policy.
+
+fix: add `'wasm-unsafe-eval'`. It lets WebAssembly compile and keeps
+JavaScript eval shut. The words are asserted by a unit test for both
+builds, and an E2E test now collects every violation the browser
+reports while a room is made and written in.
+
+### B47. the theme script was blocked by the same policy
+
+`next-themes` writes one inline script into the body, to put the class
+on `<html>` before the first paint. `src/app/layout.tsx` never gave it
+the nonce, so the policy blocked that one too: a visitor with the dark
+theme saved got a flash of light on every load. 17 of the page's 18
+scripts carried the nonce. This was the 18th.
+
+fix: read `x-nonce` in the root layout (`headers()`) and hand it to
+`ThemeProvider`.
+
+### B48. the policy forbade the app its own microphone
+
+`Permissions-Policy` said `microphone=()`, in `src/middleware.ts` and
+in `next.config.ts`. That is not a privacy setting; it is the page
+refusing its own request. A voice note could never have been recorded,
+in any build.
+
+fix: `microphone=(self)`. The rest of the list stays shut, and the E2E
+reads the header.
+
+### B49. the stack CI tests could not start
+
+Two images were broken, in ways only a build shows:
+
+- `deploy/Dockerfile.relay` copied `rate-limit.ts` and
+  `relay-binding.ts` into the relay image and not `socket-token.ts`,
+  which `index.ts` imports. The service could not load.
+- `deploy/Caddyfile` uses `rate_limit`, which comes from
+  `caddy-ratelimit`, and `docker-compose.yml` pulled the stock
+  `caddy:2`, which does not have it. The edge refused its config.
+
+So the E2E job died at "Wait for the stack to answer" on main, from
+20 November until this round, and B46 and B47 had no witness.
+
+fix: copy the file; build an edge image with the module
+(`deploy/Dockerfile.caddy`), which the release now publishes; the relay
+service has a test that starts the real process.
+
+### B50. the relay seated anyone who named a room
+
+`room:join` in `mini-services/relay-service/index.ts` verified the
+socket token "if present". A client that sent none was seated in any
+room by its id alone, and heard everything said in it: who was there,
+when, how much.
+
+fix: the token is mandatory. The relay binds the socket to the room and
+the member inside the token and closes the socket otherwise (about
+250 ms, measured through the edge).
+
+### B51. the relay kept names and keys
+
+The relay's join record stored each member's `alias`, `colorIdx`,
+`pubkey` and `ecdhPub`; `member:joined` carried the whole record to
+the room, and the join was logged with the alias in clear. None of it
+was the relay's to hold.
+
+fix: the relay keeps member ids. The roster is the registry's to serve
+and the key offers are frames like any other.
+
+### B52. two version 2 handlers outlived version 2
+
+`message:burn` rebroadcast a burn for any message id, with whatever
+`senderId` and `sig` the sender chose, and `member:typing` put an alias
+on the wire in clear. No version 3 client sent either; both were
+labelled as left for older clients.
+
+fix: both removed.
+
+### B53. the server's rotation number was used as a version
+
+`rotateTo(serverEpoch, rot, serverVersion)` made the new version
+`serverVersion ?? nextVersion(serverEpoch)`. The route's numbers count
+from zero inside an epoch, so the first one is 0, and on the wire
+`kv: 0` means "sealed under the entry key"; the second is 1, which
+every member already holds. A rotation that took the server's number
+named a key version that means something else.
+
+fix: a number from the server is an offset. The version is
+`epoch * ROTATION_VERSION_SPAN + offset`. Zero or absent means none
+was issued and the client assigns its own.
+
+### B54. re-key did not re-key
+
+`rekeyRoom` in `src/store/sessions.ts` made a new entry key, then for
+each member sealed an offer of the room's current version whose key
+bytes were that new entry key, wrapped in the same new entry key. No
+other member had it, so nobody could open the offer. The room's actual
+key never changed, and the session was flagged `legacy`.
+
+fix: a re-key is a rotation like any other: a fresh random key at the
+next version, wrapped pairwise over ECDH and in the entry key.
+
+### B55. the password change sent the password to the server
+
+`PUT /api/rooms/:id/password` took `{ password, creatorToken }` and
+derived the bundle itself. Two things wrong with that: the new password
+left the browser, against the first claim on the create sheet, and each
+call cost the server 64 MiB of argon2id.
+
+And in a room still on its password-derived key, the client swapped the
+entry key under the members: the creator sealed with the new one and
+read nobody, nobody read the creator.
+
+fix: the bundle is derived in the browser; the server receives and
+stores `{ verifier, joinProof }`. A room on its entry key is re-sealed
+under a random key before the entry key changes. The old entry key is
+retired, not dropped: it still opens what it wrapped, for the grace
+window, and is never sealed with again.
+
+### B56. a session the registry refused was left in place
+
+`refreshMembers` began with `if (!res.ok) return;`. When the password
+changed under a member, the roster read came back 403 for that member
+for good, and nothing happened: the room sat there, looking open.
+
+fix: 403 locks the room. The locked view asks for the new password.
+
+### B57. the composer took letters for a room the socket was not in
+
+The relay only hears a socket in the rooms it has joined. The composer
+checked `relayOnline` and nothing else, and after the server closes a
+socket socket.io does not reconnect on its own ("io server disconnect").
+So there was a state, reached by any kick or any failed rejoin, where
+the line looked up, the composer took a letter, and it went nowhere.
+
+fix: the store knows which rooms the socket is in (`relayRooms`). The
+composer closes until the room is among them, every emitter checks, and
+the transport reconnects by itself with backoff.
+
+### B58. a letter with no ack stayed "Sending"
+
+The relay drops a frame silently when a member is over its budget. The
+letter sat on "Sending" until the page reloaded.
+
+fix: a delivery clock. Twenty seconds without the relay's ack and the
+letter says "Not sent", with a way to try again.
+
+### B59. the room's clock ran only while the room was open
+
+The expiry timer was an effect of the chat screen. A room that timed
+out behind the desk kept its keys until the next visit.
+
+fix: the store arms the clock when the room is entered, wherever the
+tab is.
+
+### B60. a room left and entered again was on the relay and not on the desk
+
+`enterRoom` touched the card (`patchRoomCard`) instead of making it.
+For a room whose card the leave had removed, touching made nothing: the
+room lived on the relay and nowhere on the desk. The same call wrote
+`lastMembers: 1`, which is what the locked card shows after a refresh.
+
+fix: the card is made if the desk does not have it, and the member
+count is the roster's.
+
+### B61. the porch's hand-off stayed up
+
+`/?app=1&create=1` raised `porchCreate` and nothing ever lowered it.
+The URL was cleaned, the state was not, and the create form sprang open
+on every later return to the landing.
+
+fix: consumed by the first screen that acts on it.
+
+### B62. a verified mark did not show
+
+`markVerified` wrote the marks to storage and then set `members` to a
+new object holding the same arrays. A component selecting the room's
+array saw the same reference and did not render again.
+
+fix: a fresh array for that room.
+
+### B63. metrics answered anyone
+
+`GET /api/metrics` had no credential: room counts and member counts,
+to whoever asked.
+
+fix: a bearer token (`METRICS_TOKEN`), compared in constant time. With
+the variable unset the route is not there (404).
+
+### B64. evict took the caller's word for the caller
+
+`POST /api/rooms/:id/evict` read `{ memberId, callerId }` and nothing
+signed. Any member could name any other as the caller.
+
+fix: `{ memberId, callerId, ts, sig }`, with `sig` checked against the
+caller's registered signing key before the relay is asked anything.
+
+### B65. `middleware.ts` was the old name
+
+Next 16 calls the file `proxy` and exports `proxy`. The old name still
+runs, with a deprecation.
+
+fix: `src/proxy.ts`.
+
+### B66. the room shipped with the porch
+
+`next/dynamic` was called from a server component, where it does not
+split client code. The whole product was in the first load, behind a
+link most visitors never click.
+
+fix: server components for the faces, and `dynamic` with `ssr: false`
+from a client component. The room is its own chunk.
+
+### B67. the composer lost the letter on failure
+
+A failed send left the text, the attachment and the reply on the floor.
+
+fix: restored on failure, with a toast.
+
+### B68. the backup copied a live database
+
+`deploy/backup.sh` ran `cp` on the SQLite file while the app was
+writing to it, and restored by `cp` over an open one.
+
+fix: a snapshot (`VACUUM INTO`), taken from a one-off container; the
+restore insists the web service is stopped.
+
+### B69. `share.sh` edited `.env` with a sed that half the machines do not have
+
+`sed -i "s#…#"` with no suffix is GNU-only. On a Mac, `sed -i` takes
+the next argument as the backup suffix: the expression is eaten, the
+filename is read as the script, and `.env` is never edited.
+
+fix: `sed -i.bak`.
+
+### B70. the stack had no ceilings, and CI took whichever Bun was latest
+
+`docker-compose.yml` gave the services no memory limits and no
+`no-new-privileges`, and the web and relay images ran as root. The edge
+still runs on the stock image's root account, and it had every
+capability root gets in a container.
+
+fix: memory limits on every service, `no-new-privileges` on every
+service; the web and relay images run as their own accounts. The
+migration container stays root on purpose (it hands an old database
+volume over, which takes `CAP_CHOWN`). The edge keeps the one capability
+it needs, for ports 80 and 443, and drops the rest. Bun pinned to 1.4.5
+in both CI jobs.
+
+### B71. Space on "Dismiss" opened the room
+
+The new-letter banner in `src/components/cc/notice-stack.tsx` was a
+`role="button"` div with the dismiss button inside it. The div's
+`onKeyDown` answered Enter and Space with "open the room". A keyboard
+press of Space on "Dismiss" bubbled to it, so clearing the banner
+opened the room it was only meant to clear.
+
+fix: two sibling buttons.
+
+### B72. the lifetime picker was a row of stops, marked as a radio group
+
+In `src/components/cc/ttl-picker.tsx` every preset of
+`role="radiogroup"` was its own tab stop, and the arrow keys did
+nothing.
+
+fix: one tab stop, the chosen one; the arrows move the choice and the
+focus together.
+
+---
+
 ## Fixes
 
 ordered by what to do first. the first five change the wire format or the

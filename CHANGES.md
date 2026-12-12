@@ -1775,3 +1775,67 @@ metadata bullet says the bucket is visible, the reporting section
 describes what is actually there (no report button, no report
 endpoint, three ways a room ends), and the development section
 describes `start-dev.sh` as it is, tunnels included.
+
+## 33. The hardening round: the production stack, run for real (B46–B72)
+
+The rounds before this one were audits on paper, each checked by the
+suites the repo already had. This one is different in how it started.
+The four images were built as they ship (web, relay, migration, edge),
+the stack was brought up behind its own Caddy, and the Playwright
+suites were pointed at it. Nine of the first twelve tests failed, and
+all nine had one cause that no suite could have seen.
+
+`bugs/FIXES.md` sections 17 to 23 carry each fix with its check, and
+say where the check stops. This section is the index.
+
+**B46–B48, what a production build did.** The Content-Security-Policy
+had no `'wasm-unsafe-eval'`, and argon2id is WebAssembly, so in every
+build since the nonce policy landed no room could be created or
+entered. The theme script had no nonce and was blocked by the same
+policy. The permissions policy said `microphone=()`, which made a
+voice note impossible. The browser had been saying the first two in
+its console the whole time.
+
+**B49, why nobody knew.** The relay image was missing a file it
+imports and the edge image was missing the module its Caddyfile uses.
+The E2E job on main stopped at "Wait for the stack to answer" from
+20 November on, so no test ever reached a page.
+
+**B50–B52, the relay.** The socket token is mandatory at `room:join`;
+the relay keeps member ids and nothing else; two version 2 handlers
+that put names on the wire are gone.
+
+**B53–B56, the room's keys.** A number the server issues for a
+rotation is the offset inside its epoch, not the version. Re-key is a
+real rotation. A password change is derived in the browser, re-seals a
+password-keyed room before the entry key changes, and retires the old
+entry key instead of dropping it. A member whose proof the registry
+refuses has the room locked. The README states the rule this leaves:
+a password change locks the door, it does not clear the room.
+
+**B57–B62, the store.** The composer closes until the room is actually
+on the relay, and the transport reconnects by itself after a kick. A
+letter with no ack says "Not sent" and can be sent again. The room's
+clock runs wherever the tab is. A room left and re-entered gets its
+card back, and the card knows how many are in it. The porch's create
+flag is consumed once. A verified mark renders.
+
+**B63, B64, the server's doors.** Metrics answers only to its bearer
+token and does not exist without one. A silent eviction carries the
+caller's signature.
+
+**B65–B67, B71, B72, Next 16 and the keyboard.** `middleware` is
+`proxy`. The room is its own chunk instead of riding the porch's first
+load. The composer keeps a letter that failed. Space on "Dismiss"
+dismisses. The lifetime picker is a radio group.
+
+**B68–B70, deploy and CI.** The backup is a snapshot SQLite takes
+itself, and a restore refuses an open database or a changed checksum.
+`share.sh` uses a `sed` that works on a Mac. Every service has a memory
+limit and `no-new-privileges`; the web and relay images run as their
+own accounts; the edge keeps one capability; Bun is pinned in CI.
+
+The docs moved with the code: `SECURITY.md` gained the round and its
+residuals, `COMPONENTS.md` the proxy, `README.md` the password rule,
+`deploy/` its new variables, and `deploy/backups/` is ignored so a
+database snapshot can never be committed by accident.

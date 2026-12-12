@@ -1,4 +1,4 @@
-# CipherChat v1.0.0-rc2
+# CipherChat v1.0.0-rc4
 
 A conversation that leaves no trace.
 
@@ -7,69 +7,94 @@ browser. A room is a link and a password. When you are done, you burn
 it. There are no accounts, and no message history is stored on any
 server.
 
-This is the second release candidate. It is feature-complete and tested,
-and its limits are listed below. The build history is in CHANGES.md and
-is not repeated here. These notes are written for strangers.
+This is the fourth release candidate. It is feature-complete, and its
+limits are listed below. The build history is in CHANGES.md and is not
+repeated here. These notes are written for strangers.
 
-## What changed since rc1
+## Read this first: rc2 and rc3 could not work
 
-- **Protocol v3 shipped**: the whole frame body is signed, closing the
-  canonical-collision and unsigned-field holes (BUGS.md B1, B2).
-- **Join proof**: joining proves you know the room password; the roster
-  is behind the same proof; aliases and ink are derived server-side
-  from the public key (B7, B8, B9).
-- **Member update requires proof of possession**: rotating a member's
-  ECDH key now needs a signature from their registered room key (B6).
-- **Creator token hashed**: stored as SHA-256, compared in constant
-  time; old plain tokens upgrade on first use (B20).
-- **Route bodies capped at 64 KB** via one shared JSON reader (B14).
-- **Security headers**: per-request CSP nonce, nosniff, no-referrer,
-  DENY framing, permissions policy, cross-origin isolation, HSTS
-  (B15).
-- **Relay CORS pinned** to the app's origin; no wildcard (B16).
-- **Relay byte bucket** beside the frame bucket: 1 MB/s sustained,
-  8 MB burst, charged per frame (B17).
-- **Relay binds sockets to member IDs** claimed at join; a client can
-  no longer speak as another member (B32).
-- **Janitor sweeps clockless rooms** after a year of inactivity
-  (B19).
-- **Prisma migrations**: `0_init` baseline and `1_join_proof`, run
-  before the web container starts (B18).
-- **File size buckets**: 64 KB / 256 KB / 1 MB / 2 MB; a 1 KB file
-  travels in 3 frames instead of 45 (B33).
-- **File viewer is a real dialog**: focus trap, Escape closes,
-  restore on exit (B25).
-- **TTL countdown out of the live region**: speaks at 1 minute and
-  10 seconds only (B26).
-- **44px hit area on the "new password" control** (B27).
-- **Seed vault fallback is memory-only**; the comment matches the
-  code (B38).
-- **README matches the code**: protocol version, buckets, join proof,
-  three ways a room ends, start-dev.sh, migrations (B10, B35).
-- **Dead dependencies removed**; `.mimosa/` untracked; one dev
-  launcher (`start-dev.sh`); one lockfile (`bun.lock`) (B39–B43).
-- **Store sliced into lifecycle, registry, sessions, transport,
-  receive, messages, timers, desk**; memory bounded (500 letters,
-  32MB file payloads, 60-letter document window) (B28, B29).
-- **Strict mode on** (B30).
-- **Fingerprint 64 bits** in four groups (B31).
-- **Abuse report removed**: no button, no endpoint, no modal; rooms
-  end by clock, creator burn, or operator terminate only (B11–B13).
-- **LAN testing over HTTPS**: `start-dev.sh --lan` starts cloudflared
-  tunnels for app and relay, wires `NEXT_PUBLIC_RELAY_URL` to the
-  relay tunnel (B44).
-- **Password rotation**: creators can rotate the entry key with a new
-  password; higher key versions (ECDH-delivered) are unaffected.
-- **Per-member relay rate limiting**: a member with multiple sockets
-  shares one frame and byte bucket instead of multiplying it.
-- **Message virtualization**: DOM window capped at 180 messages;
-  file payloads dropped for messages outside the visible window.
-- **Legacy room badge**: pre-v2 rooms show a warning that the roster
-  is link-readable and aliases are not identity-checked.
-- **Migration downgrade story**: `deploy/MIGRATIONS.md` documents
-  backup/restore for bad migrations.
-- **trycloudflare relay**: `CADDY_SITE=*` catch-all so random tunnel
-  hostnames match; `share.sh` preserves existing `CADDY_SITE`.
+A production build of rc2 or rc3 could not create a room or enter
+one. The Content-Security-Policy those releases ship had no
+`'wasm-unsafe-eval'`. The room password is stretched by argon2id, which
+is WebAssembly, and a browser refuses to compile WebAssembly under such
+a policy. So every password failed, and the create sheet blamed the
+connection. Development builds were not affected, which is why nobody
+saw it.
+
+The rc3 images had two more faults of the same kind. The relay image
+was missing a file it imports, so the relay could not start. The edge
+configuration used a directive that the stock Caddy image does not
+carry, so the edge refused it.
+
+If you deployed either, it was not something you did. This release is
+the first one that has been run as it ships: built into its images,
+brought up behind its own edge, and driven by a browser from end to
+end.
+
+## What changed since rc3
+
+Twenty-seven findings, numbered B46 to B72 in `bugs/BUGS.md`. What a
+member notices:
+
+- **Rooms work in a production build** (B46). See above.
+- **Re-key room re-keys the room** (B54). It used to change a key
+  nobody else could open and leave the room's key as it was.
+- **Changing the password keeps the room together** (B55). The new
+  password is derived in the creator's browser and is never sent. A
+  room still keyed by its password is moved to a random key before the
+  password changes, so the members who are in it keep talking.
+- **The old password stops at the door, and only there** (B55, B56).
+  Whoever holds only the old password can no longer join. A member who
+  is already in the room stays in it until they leave or lose their
+  connection; when they come back they need the new one, and the room
+  says so instead of looking open.
+- **A letter that did not leave says so** (B58). Twenty seconds without
+  the relay's acknowledgment and it reads "Not sent", with a way to
+  try again.
+- **The composer closes when the room is not on the relay** (B57). It
+  used to take letters into a room the socket had been asked to leave,
+  and they went nowhere. It opens again by itself when the room is
+  back.
+- **Voice notes can be recorded** (B48). The page's own policy forbade
+  the microphone outright.
+- **The dark theme does not flash light on load** (B47).
+- **A room left and entered again is on the desk**, and its card knows
+  how many are in it (B60).
+- **The room's clock runs even when the room is not open** (B59). A
+  room that ran out behind the desk used to keep its keys until the
+  next visit.
+- **A failed send keeps the letter** (B67): the text, the attachment
+  and the reply are put back.
+- **Keyboard**: Space on a banner's "Dismiss" dismisses it instead of
+  opening the room (B71), and the lifetime picker's arrows move the
+  choice (B72).
+
+What an operator notices:
+
+- **The relay asks for a token and keeps no names** (B50, B51). A join
+  without one closes the socket. The relay's memory holds member ids.
+- **`/api/metrics` is closed unless you open it** (B63). Set
+  `METRICS_TOKEN` and it answers only to that bearer token. Unset, the
+  route does not exist.
+- **A silent eviction is signed by the member asking for it** (B64).
+- **Every service has a memory limit and `no-new-privileges`** (B70).
+  The web and relay images run as their own accounts. The edge keeps a
+  single capability, the one for ports 80 and 443.
+- **The edge has its own image** (B49). It is Caddy with the
+  rate-limit module; a stock Caddy cannot load this Caddyfile. The
+  release builds and publishes it beside the other three.
+- **A flood guard at the edge**, above the app's own limits, with
+  `RATE_LIMIT_SCALE` for a deployment where visitors share one address.
+- **`backup.sh` takes a snapshot, not a file copy** (B68), and a restore
+  refuses to run over an open database or a changed checksum.
+
+For the project:
+
+- **Bun is pinned in CI** (1.4.5), and the release workflow runs lint,
+  types and the test suite before it builds an image.
+- **`middleware.ts` is `proxy.ts`**, as Next 16 names it (B65).
+- **The room is its own chunk** (B66): the landing page's first load no
+  longer carries the whole product.
 
 ## What it is
 
@@ -83,25 +108,24 @@ cannot read. Keys are derived and held in your browser only.
 - Messages, files, reactions and quoted replies are encrypted, signed
   and padded to uniform sizes. The relay cannot tell typing from
   messages. A file is padded to the smallest size bucket that holds
-  it, so the relay learns the bucket and not the file's true size, and
-  a small file does not cost the traffic of a large one.
+  it, so the relay learns the bucket and not the file's true size.
 - Message timers run from 5 seconds to 24 hours. Rooms can be set to
-  expire, from minutes to 30 days, or to last until burned. Any member
+  expire, from minutes to 30 days, or to last until burned. The creator
   can burn the room for everyone.
 - Photos are checked for EXIF metadata. If the metadata cannot be
   stripped, the photo is not sent.
 - Keys rotate on every departure, to a new random key that is not
   derived from the password. A member who closes the tab without leaving
-  is removed after two minutes, as long as anyone remains connected.
+  is written out after two minutes, as long as anyone remains connected.
 - PWA: installs from the browser, has an offline shell, and shows local
   notifications while the app is running.
 - Self-hosting uses the same Docker Compose stack as the public
-  deployment. Setup needs an access token and a hostname. See `deploy/`.
+  deployment. See `deploy/`.
 
 ## What it isn't
 
 - Not a Signal competitor. No accounts, no contact graph, no voice or
-  video, no long-lived identity. It is a room, not a messenger.
+  video calls, no long-lived identity. It is a room, not a messenger.
 - Not anonymous. The relay sees who talks to whom, when, and how much.
   Frame sizes are uniform, so file sizes and typing patterns are
   hidden, but the fact of communication is not.
@@ -113,39 +137,46 @@ cannot read. Keys are derived and held in your browser only.
 ## The limits
 
 README.md has a section called "What CipherChat does NOT protect
-against" and it is unchanged for marketing. The short version: the relay
-sees metadata. The room password cannot be changed, so password
-knowledge is permanent, which is why rotation keys are random and
-password-independent. Endpoint compromise reads everything. Mobile
-notifications arrive only while the app is running, and MOBILE.md
-explains why and what web push would cost.
+against". The short version:
 
-One more used to be in this list and is not any more. A member who had
-the room key could change parts of another member's message, because
-the signature covered the text and not everything else in the frame.
-File names, view-once flags and timers could be altered in a re-sealed
-frame and the signature still passed. The server could never do this,
-only a room member could. Protocol v3 signs the whole frame body, so it
-does not work any more. The details are in bugs/BUGS.md B2.
+- **The relay sees metadata.** Who talks to whom, when, how much.
+- **A password change locks the door, it does not clear the room.**
+  Members who are in keep talking. To remove someone for good, burn the
+  room.
+- **A room still on its first, password-derived key has no secrecy from
+  password holders.** It moves to a random key at the first departure,
+  re-key or password change.
+- **Endpoint compromise reads everything.**
+- **Mobile notifications arrive only while the app is running.**
+  MOBILE.md says why, and what web push would cost.
+- **Insiders can sabotage.** A member can publish the room key out of
+  band. Group end-to-end encryption keeps outsiders out; it cannot
+  police participants.
 
-Every security property in these notes is enforced by a named test, and
-the product contract by the E2E golden path. The suite inventory and
-count are in CHANGES.md. The security contract is in SECURITY.md, the
-dependency-audit policy in AUDIT.md, and the threat model in DESIGN.md
-§6.
+Every security property in these notes is enforced by a named test. The
+suite inventory is in CHANGES.md, the security contract in SECURITY.md,
+the dependency-audit policy in AUDIT.md, and the threat model in
+DESIGN.md §6. What is still open is in `bugs/BUGS.md`.
 
 ## Verify it
 
 ```bash
-bun install && bun run test    # the security property suite
-bunx playwright test           # the E2E golden path, needs a dev stack,
-                               # see README
+bun install
+bun run lint
+bunx tsc --noEmit
+bun run test                    # the unit suites
+
+# The E2E suite runs against the production stack, never a mock:
+docker compose -f deploy/docker-compose.yml up -d --build
+E2E_BASE_URL=http://localhost bunx playwright test
 ```
 
-CI runs both on every push. The E2E job builds the production Docker
-stack on the runner and drives the whole product through it: create,
-join, message, reply, react, EXIF strip with byte verification in the
-receiver's viewer, view-once, leave, rotation, rejoin, burn.
+The E2E suite drives the whole product through the built images and the
+edge: create, join, message, reply, react, EXIF strip with byte
+verification in the receiver's viewer, view-once, leave, rotation,
+rejoin, burn; then a tokenless relay join, a line that goes down and
+comes back, a password change, a re-key, a silent departure, and four
+members in one room.
 
 ## Deploy it
 
@@ -153,25 +184,34 @@ receiver's viewer, view-once, leave, rotation, rejoin, burn.
 
 ```
 ghcr.io/izumitempest/cipherchat-web:<tag>
+ghcr.io/izumitempest/cipherchat-web-migrate:<tag>
 ghcr.io/izumitempest/cipherchat-relay:<tag>
+ghcr.io/izumitempest/cipherchat-caddy:<tag>
 ```
 
-**Deploy bundle** (attached to every release):
+**Deploy bundle** (attached to every release): `docker-compose.yml`,
+`Caddyfile`, `.env.example`, `start.sh`, `backup.sh`, and a
+plain-English `README.md`. Unzip, edit `.env` with your
+`RELAY_INTERNAL_TOKEN` and `CADDY_SITE`, then run `./start.sh`. Your
+instance is live at `https://<CADDY_SITE>`. Nothing is built on your
+machine: the compose file pulls the images above, pinned to this
+release.
 
-Download `cipherchat-deploy-<tag>.zip` from the release page. It contains
-`docker-compose.yml`, `Caddyfile`, `.env.example`, `start.sh`, and a
-plain-English `README.md`. Unzip, edit `.env` with your `RELAY_INTERNAL_TOKEN`
-and `CADDY_SITE`, then run:
+### Upgrading from an earlier bundle
 
-```bash
-./start.sh
-```
-
-Your CipherChat instance is live at `https://<CADDY_SITE>`. No building
-required — the compose file pulls the pre-built images from GHCR.
+- Take this bundle's `docker-compose.yml` and `Caddyfile` both. The
+  edge is a different image now, and the two files go together.
+- The database needs nothing from you. The migration container applies
+  the schema and, on a volume written by an older release, hands it to
+  the account the web server runs as now.
+- Three new settings, all optional: `RATE_LIMIT_SCALE` (raise it where
+  visitors share one address), `METRICS_TOKEN` (opens `/api/metrics`),
+  and `CADDY_RATE_LIMIT_EVENTS`.
+- If you back up with `backup.sh`: the script changed. It now snapshots
+  the stack's database through the web image, and it refuses to restore
+  over a running server. Read its header before the first run.
 
 See `deploy/MIGRATIONS.md` for backup and migration procedures.
-
 
 ## Reporting
 
@@ -181,34 +221,23 @@ See `deploy/MIGRATIONS.md` for backup and migration procedures.
   said so.
 - There is no in-app abuse report. A room ends when its time runs out,
   when the creator burns it, or when the operator terminates it. The
-  operator holds a token-guarded terminate for legal cases, and the
-  creator holds the burn button. The mechanics are in SECURITY.md.
+  mechanics are in SECURITY.md.
 
-The in-app report went because it could only ever end a room, and the
-server has no content to review. The graded version was still one POST
-away from a burn for anyone holding an invite link. The mechanics and
-the reasons are in SECURITY.md and bugs/BUGS.md B11, B12 and B13.
+## What "rc4" means
 
-## What "rc1" means
+The code is feature-complete, and the gates were run on the tree this
+release is cut from: lint, types, the unit suites, the production
+build, and the E2E suite against the stack as it ships. What has not
+been run is CI itself on GitHub: nothing was pushed while this was
+written. What remains before v1.0.0 is operational rather than code: a
+domain, a Docker host, and a first deployment.
 
-The code is feature-complete and the gates are green: lint, types,
-property tests, E2E, dependency audit. What remains before v1.0.0 is
-operational rather than code: a domain, a Docker host, and a first
-deployment of the Compose stack.
-
-That was true when rc1 was cut. It is not the whole picture now. The
-canonical signing work above is done, in protocol v3. The member
-registry write path asks for proof of possession, and the join path
-proves the joiner knows the password, with a fresh HMAC the server can
-check and the room key still cannot be derived from. The room roster
-is behind the same proof, the alias is the server's derivation, the
-creator token is stored hashed, and every route body has a byte cap.
-
-The client's memory is bounded too: a room keeps 500 letters and 32MB
-of file bytes, the file bytes live outside the message list, and the
-document holds 60 letters at a time.
-
-What is still open is listed in bugs/BUGS.md.
+The honest edge of this release is how it was found. Every release
+before it passed the suites the project had, and could not make a room.
+The suites never opened a page under a production policy, and the one
+job that would have never reached one. What the checks here still do
+not cover is written down in `bugs/FIXES.md`, section by section, under
+"Still rough".
 
 Every document in this repository follows one rule: claims are checked
 against the code, and known limits are written down rather than hidden.

@@ -22,7 +22,13 @@ import { getCipher } from "@/lib/room-protocol";
 import { getSession } from "@/lib/session";
 import { isReactionMark, type MessageView, type ReactionMark } from "@/lib/types";
 import type { WireFrame } from "@/lib/protocol";
-import { cancelBurnTimer, scheduleBurn } from "@/store/timers";
+import { isRelayRoomJoined, sendFrames } from "@/store/relay-join";
+import {
+  armDeliveryClock,
+  cancelBurnTimer,
+  cancelDeliveryClock,
+  scheduleBurn,
+} from "@/store/timers";
 import type { AppSlice, StoreSet } from "@/store/types";
 
 /** How many letters a room keeps in memory. The oldest go when the
@@ -32,7 +38,13 @@ export const MESSAGE_CAP = 200;
 
 /** How many bytes of file payload a room keeps. The oldest file goes
  *  when the budget is reached; its message stays, without the bytes,
- *  and says so. 32 MB is about sixteen maximum-size files. */
+ *  and says so. 32 MB is about sixteen maximum-size files.
+ *
+ *  This budget is the whole of the payload bound. Files are NOT also
+ *  dropped for scrolling out of the visible window: a letter the
+ *  reader scrolled past would come back without its file. A file
+ *  leaves with its message (burn, cap) or with the budget, never with
+ *  the scrollbar. */
 export const FILE_PAYLOAD_BUDGET = 32 * 1024 * 1024;
 
 /** One file's bytes, and the room they belong to. */
@@ -45,6 +57,9 @@ export interface FilePayloadEntry {
  *  names the file. The key is the message id, so a card can find its
  *  bytes without knowing the room. */
 export type PayloadStore = Record<string, FilePayloadEntry>;
+
+/** What became of an attempt to send. */
+export type SendResult = { ok: true } | { ok: false; reason: "offline" | "seal" };
 
 /** Append a letter, and keep the list inside its cap. The oldest
  *  letter is dropped when the cap is reached. */
@@ -215,16 +230,32 @@ export function patchView(
   }));
 }
 
+/* ------------------------------------------------------------------
+   The timers a burning letter leaves behind: nothing of it waits.
+   ------------------------------------------------------------------ */
+const burning = new Map<string, Timer>();
+
+type Timer = ReturnType<typeof setTimeout>;
+
 /** A letter burning: phase one marks it, phase two takes it out. The
- *  bytes go with it, so a burned file leaves nothing behind. */
+ *  bytes go with it, so a burned file leaves nothing behind. A letter
+ *  can only burn once: a second request for the same letter (the clock
+ *  and a hand, say) never schedules a second removal. */
 export function onMessageBurn(set: StoreSet, roomId: string, messageId: string): void {
+  cancelBurnTimer(messageId);
+  cancelDeliveryClock(messageId);
   set((s) => ({
     messages: {
       ...s.messages,
       [roomId]: patchMessage(s.messages[roomId] ?? [], messageId, { status: "burning" }),
     },
   }));
-  setTimeout(() => {
+  if (burning.has(messageId)) return;
+  const t = setTimeout(() => {
+    burning.delete(messageId);
+    // The room may have been closed in the meantime: this must not
+    // bring its message list back as an empty entry.
+    if (!getSession(roomId)) return;
     set((s) => ({
       messages: {
         ...s.messages,
@@ -233,6 +264,19 @@ export function onMessageBurn(set: StoreSet, roomId: string, messageId: string):
       filePayloads: dropPayload(s.filePayloads, roomId, messageId),
     }));
   }, 620);
+  burning.set(messageId, t);
+}
+
+/** The room is gone: none of its letters is still on its way out. */
+export function cancelBurning(roomId: string, messages: { id: string }[]): void {
+  for (const m of messages) {
+    const t = burning.get(m.id);
+    if (t !== undefined) {
+      clearTimeout(t);
+      burning.delete(m.id);
+    }
+  }
+  void roomId;
 }
 
 /* ------------------------------------------------------------------
@@ -241,37 +285,49 @@ export function onMessageBurn(set: StoreSet, roomId: string, messageId: string):
 
 export const messagesSlice: AppSlice = (set, get) => ({
   /* ------------------------------------------------- send ---- */
-
   sendMessage: async (text, file, ttlOverride, reply) => {
     const viewOnce = !!file?.viewOnce;
     const { activeRoomId } = get();
-    if (!activeRoomId) return;
+    if (!activeRoomId) return { ok: false, reason: "offline" };
     const session = getSession(activeRoomId);
     const cipher = getCipher(activeRoomId);
-    if (!session || !cipher) return;
+    if (!session || !cipher) return { ok: false, reason: "offline" };
     const trimmed = text.trim();
-    if (!trimmed && !file) return;
+    if (!trimmed && !file) return { ok: false, reason: "seal" };
+
+    // The relay hears a socket only in the rooms it has joined, and
+    // drops what it hears from anywhere else without a word. A letter
+    // sent now would be "Sending" forever: it stays on the slip.
+    if (!getRelay().connected || !isRelayRoomJoined(session.roomId)) {
+      return { ok: false, reason: "offline" };
+    }
 
     const ttlSec = (ttlOverride !== undefined ? ttlOverride : session.defaultTtl) || undefined;
     const ts = Date.now();
 
     let frames: WireFrame[];
-    if (file) {
-      const sha = await sha256HexOfBytes(fromB64(file.dataB64));
-      frames = await cipher.sealFile({
-        name: file.name,
-        mime: file.mime,
-        size: file.size,
-        dataB64: file.dataB64,
-        sha,
-        // The caption rides the meta frame's canonical-signed text field.
-        text: trimmed || undefined,
-        ttlSec,
-        viewOnce: viewOnce || undefined,
-        reply,
-      });
-    } else {
-      frames = await cipher.sealText({ text: trimmed, ttlSec, reply });
+    try {
+      if (file) {
+        const sha = await sha256HexOfBytes(fromB64(file.dataB64));
+        frames = await cipher.sealFile({
+          name: file.name,
+          mime: file.mime,
+          size: file.size,
+          dataB64: file.dataB64,
+          sha,
+          // The caption rides the meta frame's canonical-signed text field.
+          text: trimmed || undefined,
+          ttlSec,
+          viewOnce: viewOnce || undefined,
+          reply,
+        });
+      } else {
+        frames = await cipher.sealText({ text: trimmed, ttlSec, reply });
+      }
+    } catch {
+      // Sealing broke (a frame that does not fit its bucket, a key
+      // that is not installed). The letter has not left.
+      return { ok: false, reason: "seal" };
     }
     // The first frame's id IS the message id (text frame, or the file
     // meta frame); the relay acks it and the view flips to "sent".
@@ -305,22 +361,100 @@ export const messagesSlice: AppSlice = (set, get) => ({
       scheduleBurn(session.roomId, id, ts + ttlSec * 1000, (r, m) => onMessageBurn(set, r, m));
     }
 
-    const relay = getRelay();
-    for (const f of frames) {
-      relay.emit("message:send", { roomId: session.roomId, envelope: f });
+    sendFrames(session.roomId, frames);
+    // No ack from the relay inside the window means the frame did not
+    // make it: the relay drops silently once a member is over its
+    // budget. The letter says so, with a way to try again.
+    armDeliveryClock(id, () => patchView(set, session.roomId, id, { status: "failed" }));
+    return { ok: true };
+  },
+
+  /* --------------------------------------------- retry ---- */
+  retryMessage: async (roomId, messageId) => {
+    const session = getSession(roomId);
+    const cipher = getCipher(roomId);
+    const msg = (get().messages[roomId] ?? []).find((m) => m.id === messageId);
+    if (!session || !cipher || !msg || !msg.self || msg.status !== "failed") return;
+    if (!getRelay().connected || !isRelayRoomJoined(roomId)) return;
+    const dataB64 = get().filePayloads[msg.id]?.dataB64;
+    const isFile = msg.kind === "file" && !!msg.file;
+    if (isFile && !dataB64) return; // the bytes are gone; nothing to send again
+
+    patchView(set, roomId, msg.id, { status: "sending" });
+    let frames: WireFrame[];
+    try {
+      frames = isFile
+        ? await cipher.sealFile({
+            name: msg.file!.name,
+            mime: msg.file!.mime,
+            size: msg.file!.size,
+            dataB64: dataB64!,
+            sha: await sha256HexOfBytes(fromB64(dataB64!)),
+            text: msg.text || undefined,
+            ttlSec: msg.ttlSec,
+            viewOnce: msg.viewOnce || undefined,
+            reply: msg.replyTo,
+          })
+        : await cipher.sealText({ text: msg.text ?? "", ttlSec: msg.ttlSec, reply: msg.replyTo });
+    } catch {
+      patchView(set, roomId, msg.id, { status: "failed" });
+      return;
     }
+
+    // A retry is a new frame, so it has a new id. The letter keeps its
+    // place in the room and takes the new id, so the relay's ack finds
+    // it; the file's bytes move to the new id with it.
+    const nextId = frames[0].id;
+    const ts = Date.now();
+    const ttlSec = msg.ttlSec;
+    cancelBurnTimer(msg.id);
+    cancelDeliveryClock(msg.id);
+    set((s) => {
+      const payloads = { ...s.filePayloads };
+      if (payloads[msg.id]) {
+        payloads[nextId] = payloads[msg.id];
+        delete payloads[msg.id];
+      }
+      return {
+        messages: {
+          ...s.messages,
+          [roomId]: (s.messages[roomId] ?? []).map((m) =>
+            m.id === msg.id
+              ? {
+                  ...m,
+                  id: nextId,
+                  status: "sending",
+                  ts,
+                  expiresAt: ttlSec ? ts + ttlSec * 1000 : undefined,
+                }
+              : m,
+          ),
+        },
+        filePayloads: payloads,
+      };
+    });
+    if (ttlSec) {
+      scheduleBurn(roomId, nextId, ts + ttlSec * 1000, (r, m) => onMessageBurn(set, r, m));
+    }
+    sendFrames(roomId, frames);
+    armDeliveryClock(nextId, () => patchView(set, roomId, nextId, { status: "failed" }));
   },
 
   /* --------------------------------------------- view-once --- */
 
+  /** Spend a view-once file. Opening it is the reader's act, and it
+   *  spends the file for the whole room: that is what "view once"
+   *  means here (the first reader consumes it), so the frame is any
+   *  member's to send, and every receiver honours it for the letter
+   *  it names. */
   spendViewOnce: (roomId, messageId) => {
     patchView(set, roomId, messageId, { spent: true });
     const cipher = getCipher(roomId);
     if (cipher) {
-      void cipher.sealSpent(messageId).then((frames) => {
-        const relay = getRelay();
-        for (const f of frames) relay.emit("message:send", { roomId, envelope: f });
-      });
+      cipher.sealSpent(messageId).then(
+        (frames) => sendFrames(roomId, frames),
+        () => {/* the room changed under the seal: nothing to send */},
+      );
     }
   },
 
@@ -341,10 +475,10 @@ export const messagesSlice: AppSlice = (set, get) => ({
         [roomId]: applyMarkToggle(s.messages[roomId] ?? [], messageId, session.memberId, mark),
       },
     }));
-    void cipher.sealReact(messageId, mark).then((frames) => {
-      const relay = getRelay();
-      for (const f of frames) relay.emit("message:send", { roomId, envelope: f });
-    });
+    cipher.sealReact(messageId, mark).then(
+      (frames) => sendFrames(roomId, frames),
+      () => {/* the mark stays local: the room changed under the seal */},
+    );
   },
 
   /* --------------------------------------------- burn-one ---- */
@@ -360,26 +494,13 @@ export const messagesSlice: AppSlice = (set, get) => ({
     const msg = (get().messages[target] ?? []).find((m) => m.id === messageId);
     if (!session || !cipher || !msg || !msg.self || msg.kind === "system") return;
 
-    const frames = await cipher.sealBurn(messageId);
-    const relay = getRelay();
-    for (const f of frames) relay.emit("message:send", { roomId: target, envelope: f });
-
-    cancelBurnTimer(messageId);
+    let frames: WireFrame[];
+    try {
+      frames = await cipher.sealBurn(messageId);
+    } catch {
+      return;
+    }
+    sendFrames(target, frames);
     onMessageBurn(set, target, messageId);
-  },
-
-  /** Drop file payloads for messages that are not in the visible
-   *  window. Keeps the room's byte budget honest for long-lived
-   *  rooms where the reader scrolls back through many messages. */
-  dropNonVisiblePayloads: (roomId, visibleIds) => {
-    set((s) => {
-      const payloads = s.filePayloads[roomId];
-      if (!payloads) return {};
-      const toDrop = Object.keys(payloads).filter((id) => !visibleIds.has(id));
-      if (toDrop.length === 0) return {};
-      const next = { ...s.filePayloads };
-      for (const id of toDrop) delete next[id];
-      return { filePayloads: next };
-    });
   },
 });

@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { headers } from "next/headers";
 import { Lora, Inter, IBM_Plex_Mono } from "next/font/google";
 import { ThemeProvider } from "next-themes";
 import { Toaster } from "@/components/ui/sonner";
@@ -83,17 +84,29 @@ export const viewport: Viewport = {
   interactiveWidget: "resizes-content",
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  // The proxy makes a nonce per request (src/proxy.ts) and hands it
+  // down as x-nonce. Next puts it on the scripts it injects itself.
+  // The theme script is the app's own, so it has to be given the
+  // nonce here: without it the policy blocked the script, and a saved
+  // theme flashed light before the first paint caught up.
+  const nonce = (await headers()).get("x-nonce") ?? undefined;
+
   return (
     <html lang="en" suppressHydrationWarning>
       <body
         className={`${lora.variable} ${inter.variable} ${plexMono.variable} bg-paper text-charcoal font-sans antialiased`}
       >
-        <ThemeProvider attribute="class" defaultTheme="light" enableSystem={false}>
+        <ThemeProvider
+          attribute="class"
+          defaultTheme="light"
+          enableSystem={false}
+          nonce={nonce}
+        >
           {children}
           {/* Paper grain - the whole world is paper, even at night */}
           <div className="grain" aria-hidden="true" />

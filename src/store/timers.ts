@@ -2,12 +2,14 @@
 // like the keys: nothing here is persisted, and a page reload clears
 // all of it.
 //
-// Five families:
+// Seven families:
 //   burn       — a letter's own clock, when it leaves
 //   typing     — the whisper's clock, and the send throttle
 //   cover      — the heartbeat that hides silence
 //   rotation   — the hourly re-seal check
 //   grace      — the silent-departure clock
+//   expiry     — the room's own clock, when it closes
+//   delivery   — how long a letter waits for the relay's ack
 //
 // The callbacks that reach back into the store are passed in, so this
 // module stays a leaf: it never imports the store.
@@ -16,10 +18,13 @@ import { getCipher } from "@/lib/room-protocol";
 import { getSession } from "@/lib/session";
 import { getRelay } from "@/lib/relay";
 import { SILENT_GRACE_MS } from "@/lib/silent-grace";
-import type { StoreSet } from "@/store/types";
+import { isRelayRoomJoined, sendFrames } from "@/store/relay-join";
+import type { StoreGet, StoreSet } from "@/store/types";
+
+type Timer = ReturnType<typeof setTimeout>;
 
 /* ------------ TTL burn scheduling (module memory) ------------ */
-const burnTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const burnTimers = new Map<string, Timer>();
 
 /** A letter's clock. When it runs, the letter leaves. */
 export function scheduleBurn(
@@ -40,7 +45,7 @@ export function scheduleBurn(
 /** Stop one letter's clock: the letter was burned by hand. */
 export function cancelBurnTimer(messageId: string): void {
   const t = burnTimers.get(messageId);
-  if (t) {
+  if (t !== undefined) {
     clearTimeout(t);
     burnTimers.delete(messageId);
   }
@@ -49,21 +54,54 @@ export function cancelBurnTimer(messageId: string): void {
 /** Stop every clock in a room: the room is over, or you left it. */
 export function cancelBurns(roomId: string, messages: { id: string }[]): void {
   for (const m of messages) {
-    if (m.id) cancelBurnTimer(m.id);
+    if (m.id) {
+      cancelBurnTimer(m.id);
+      cancelDeliveryClock(m.id);
+    }
   }
   void roomId;
+}
+
+/* ------------ delivery (the relay's ack) ------------ */
+const deliveryTimers = new Map<string, Timer>();
+
+/** How long a letter waits for the relay to ack its first frame. The
+ *  relay acks within milliseconds or never: it drops a frame without a
+ *  word once the member is over its budget. */
+export const DELIVERY_TIMEOUT_MS = 20_000;
+
+/** Start a letter's delivery clock. If the relay has not acked it by
+ *  the time this runs, it did not make it. */
+export function armDeliveryClock(messageId: string, onTimeout: () => void): void {
+  cancelDeliveryClock(messageId);
+  deliveryTimers.set(
+    messageId,
+    setTimeout(() => {
+      deliveryTimers.delete(messageId);
+      onTimeout();
+    }, DELIVERY_TIMEOUT_MS),
+  );
+}
+
+/** The relay acked the letter: its delivery clock stops. */
+export function cancelDeliveryClock(messageId: string): void {
+  const t = deliveryTimers.get(messageId);
+  if (t !== undefined) {
+    clearTimeout(t);
+    deliveryTimers.delete(messageId);
+  }
 }
 
 /* ------------ typing whispers (transient by design) ------------ */
 export const TYPING_TTL_MS = 3500;
 export const TYPING_EMIT_THROTTLE_MS = 2500;
 const typingLastEmit = new Map<string, number>();
-const typingPruneTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const typingPruneTimers = new Map<string, Timer>();
 
 /** The typing signal's own clock: after it, the whisper is gone. */
 export function pruneTypingLater(set: StoreSet, roomId: string): void {
   const existing = typingPruneTimers.get(roomId);
-  if (existing) clearTimeout(existing);
+  if (existing !== undefined) clearTimeout(existing);
   const t = setTimeout(() => {
     typingPruneTimers.delete(roomId);
     set((s) => {
@@ -99,6 +137,15 @@ export function clearTyping(set: StoreSet, roomId: string, memberId: string): vo
   });
 }
 
+/** The room is gone: its whisper clock goes with it. */
+export function clearTypingTimers(roomId: string): void {
+  const t = typingPruneTimers.get(roomId);
+  if (t !== undefined) {
+    clearTimeout(t);
+    typingPruneTimers.delete(roomId);
+  }
+}
+
 /* ---------------- cover traffic (round 33) ---------------- */
 // Sealed cover frames on a steady cadence, per room. The wire shape
 // is byte-identical to a text message (20480+16 control bytes,
@@ -114,11 +161,17 @@ export function startCoverFor(roomId: string): void {
     const session = getSession(roomId);
     const cipher = getCipher(roomId);
     if (!session || !cipher || !session.coverTraffic) return;
-    const frames = cipher.sealCover();
-    void frames.then((fs) => {
-      const relay = getRelay();
-      for (const f of fs) relay.emit("message:send", { roomId, envelope: f });
-    });
+    // A cover frame is only worth its bytes if the relay takes it. The
+    // relay hears nothing from a socket that is not in the room, and a
+    // frame queued for a long outage is refused by the replay window
+    // when it finally lands.
+    if (!getRelay().connected || !isRelayRoomJoined(roomId)) return;
+    cipher.sealCover().then(
+      (fs) => sendFrames(roomId, fs),
+      () => {
+        // The room changed under the seal: nothing to send.
+      },
+    );
   };
   // Jitter: a perfectly metronomic sender is itself a signal. 8s ± up
   // to 2s each tick, enough to blur the heartbeat without breaking it.
@@ -157,19 +210,29 @@ export function startRotationFor(
       const cipher = getCipher(roomId);
       const session = getSession(roomId);
       if (!cipher || !session) return;
+      // A rotation is a delivery: the offers go out over the socket. A
+      // coordinator whose socket is out of the room would move its own
+      // key forward and leave everyone else on the old one, so an
+      // offline coordinator does not rotate at all. The clock runs
+      // again in a minute.
+      if (!getRelay().connected || !isRelayRoomJoined(roomId)) return;
       const now = Date.now();
       if (cipher.expectedCoordinator() !== session.memberId) return;
       if (!cipher.currentKeyStaleAt(now)) return;
       // rot=false: same ECDH-wrapped, signed, registry-gated delivery,
       // but not the leave ceremony, so receivers install silently. The
       // single user-visible line comes from us, once, on schedule.
-      void cipher.rotateTo(undefined, false).then((offers) => {
-        const relay = getRelay();
-        for (const f of offers) relay.emit("message:send", { roomId, envelope: f });
-        if (offers.length > 0) {
-          onSystemLine(roomId, "The room re-sealed itself on schedule.");
-        }
-      });
+      cipher.rotateTo(undefined, false).then(
+        (offers) => {
+          sendFrames(roomId, offers);
+          if (offers.length > 0) {
+            onSystemLine(roomId, "The room re-sealed itself on schedule.");
+          }
+        },
+        () => {
+          // The room changed under the rotation: next tick retries.
+        },
+      );
     }, ROTATION_TICK_MS),
   );
 }
@@ -180,6 +243,59 @@ export function stopRotationFor(roomId: string): void {
     clearInterval(t);
     rotationTimers.delete(roomId);
   }
+}
+
+/* ---------------- the room's own clock ---------------- */
+// A room with a lifetime closes when it runs out, wherever this tab
+// happens to be. The clock lives here, with the others, so the room is
+// torn down (keys, cover, rotation, drafts) even while its chat screen
+// is closed: the screen only adds the courtesy of a toast.
+
+const expiryTimers = new Map<string, Timer>();
+/** setTimeout cannot wait longer than this (about 24.8 days), and a
+ *  room may be set to live for thirty. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+export function startRoomExpiry(
+  roomId: string,
+  expiresAt: number,
+  onExpire: (roomId: string) => void,
+): void {
+  stopRoomExpiry(roomId);
+  const arm = () => {
+    const left = expiresAt - Date.now();
+    if (left <= 0) {
+      expiryTimers.delete(roomId);
+      onExpire(roomId);
+      return;
+    }
+    expiryTimers.set(
+      roomId,
+      setTimeout(arm, Math.min(left, MAX_TIMEOUT_MS)),
+    );
+  };
+  arm();
+}
+
+export function stopRoomExpiry(roomId: string): void {
+  const t = expiryTimers.get(roomId);
+  if (t !== undefined) {
+    clearTimeout(t);
+    expiryTimers.delete(roomId);
+  }
+}
+
+/** Put a room's clock where its deadline says: armed at the deadline,
+ *  or stopped when the room has none (it lives until it is burned).
+ *  Called on entry, and again when the creator changes the lifetime. */
+export function armRoomExpiry(
+  get: StoreGet,
+  roomId: string,
+  expiresAt: number | undefined,
+): void {
+  stopRoomExpiry(roomId);
+  if (expiresAt === undefined) return;
+  startRoomExpiry(roomId, expiresAt, (id) => get().closeExpiredRoom(id));
 }
 
 /* ==================================================================
@@ -196,12 +312,16 @@ export function stopRotationFor(roomId: string): void {
    confirmed eviction, random new key, pairwise ECDH delivery.
    ================================================================== */
 
-const silentGrace = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
+const silentGrace = new Map<string, Map<string, Timer>>();
 
+/** Start (or keep) the grace clock for one offline member. The clock
+ *  only ever starts once per member: a second call while one is
+ *  running leaves the first alone. */
 export function startGraceTimer(
   roomId: string,
   memberId: string,
   onEvict: (roomId: string, memberId: string) => void,
+  delayMs: number = SILENT_GRACE_MS,
 ): void {
   const session = getSession(roomId);
   if (!session || session.memberId === memberId) return; // nothing to act with; never for self
@@ -216,12 +336,19 @@ export function startGraceTimer(
     setTimeout(() => {
       room.delete(memberId);
       onEvict(roomId, memberId);
-    }, SILENT_GRACE_MS),
+    }, delayMs),
   );
 }
 
+/** The member came back: their clock stops, and is really stopped.
+ *  (It used to be dropped from the map and left running; the expiry
+ *  re-check made that harmless, and a cleared timer makes it free.) */
 export function cancelGraceTimer(roomId: string, memberId: string): void {
-  silentGrace.get(roomId)?.delete(memberId);
+  const room = silentGrace.get(roomId);
+  if (!room) return;
+  const t = room.get(memberId);
+  if (t !== undefined) clearTimeout(t);
+  room.delete(memberId);
 }
 
 export function clearRoomGrace(roomId: string): void {

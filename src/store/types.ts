@@ -70,7 +70,9 @@ export interface AppState {
   inviteCode: string | null;
   /** The porch's hand-off: /?app=1&create=1#/new arrived,
    *  consumed (and cleaned from the URL) during init, so the
-   *  landing can open the create form on its first render. */
+   *  landing can open the create form on its first render. The landing
+   *  calls consumePorchCreate once it has, so the flag lives for one
+   *  visit. */
   porchCreate: boolean;
 
   roomCards: RoomCard[];
@@ -82,6 +84,11 @@ export interface AppState {
   members: Record<string, MemberPublic[]>;
   typing: Record<string, TypingSignal[]>;
   relayOnline: boolean;
+  /** Which rooms this socket is in, per the relay. A room is false from
+   *  the moment its socket drops until it has joined again with a fresh
+   *  token; the relay hears nothing from a socket that is not in the
+   *  room, so the composer waits. */
+  relayRooms: Record<string, boolean>;
   resealing: Record<string, boolean>;
   sealing: SealingState | null;
   burn: { roomId: string } | null;
@@ -100,18 +107,26 @@ export interface AppState {
   adjustRoomTtl: (roomId: string, ttlSec: number) => Promise<{ ok: boolean; reason?: string }>;
   /** The room's time ran out while we were in it: mark and step out. */
   closeExpiredRoom: (roomId: string) => void;
+  /** The room lives, but this session can no longer open it (the
+   *  password changed while the tab was away): drop the keys, keep the
+   *  card on the desk as locked, and step out. */
+  lockRoom: (roomId: string) => void;
+  /** Send a letter. Resolves once the frames are on the wire; false
+   *  when they never left (the room is not on the relay, or sealing
+   *  broke), in which case nothing is kept and the caller puts the
+   *  words back on the slip. */
   sendMessage: (
     text: string,
     file?: Omit<FilePayload, "sha"> & { viewOnce?: boolean },
     ttlOverride?: TtlChoice,
     reply?: ReplySnapshot,
-  ) => Promise<void>;
+  ) => Promise<{ ok: boolean; reason?: "offline" | "seal" }>;
+  /** A letter that failed: seal it again and send it as a new letter. */
+  retryMessage: (roomId: string, messageId: string) => Promise<void>;
   emitTyping: (roomId: string) => void;
   spendViewOnce: (roomId: string, messageId: string) => void;
   reactToMessage: (roomId: string, messageId: string, mark: string) => void;
   burnMessage: (roomId: string, messageId: string) => Promise<void>;
-  /** Drop file payloads for messages outside the visible window. */
-  dropNonVisiblePayloads: (roomId: string, visibleIds: Set<string>) => void;
   burnRoom: (roomId: string) => Promise<{ ok: boolean; reason?: "refused" | "no-answer" }>;
   finishRoomBurn: (roomId: string) => void;
   leaveRoom: (roomId: string) => Promise<void>;
@@ -124,7 +139,9 @@ export interface AppState {
   panicLock: () => void;
   setCoverTraffic: (roomId: string, on: boolean) => void;
   setDefaultTtl: (roomId: string, ttl: TtlChoice) => void;
-  /** Creator-only: rotate the entry key with a new password. */
+  /** Creator-only: change the room's password. The new password is
+   *  derived here and never leaves the browser; the server receives the
+   *  new key bundle and join verifier, and nothing else. */
   changePassword: (roomId: string, newPassword: string) => Promise<{ ok: boolean; reason?: string }>;
   /** Upgrade a legacy room to protocol v2 (join proof + verifier). */
   upgradeRoom: (
@@ -133,11 +150,25 @@ export interface AppState {
     joinProof: string,
     creatorToken: string,
   ) => Promise<{ ok: boolean; reason?: string; alreadyUpgraded?: boolean }>;
-  /** Full re-key: replace the entry key with a random key no password can derive. */
+  /** Creator-only: re-seal the room now. A fresh random room key is
+   *  delivered pairwise to everyone who is online, the same re-seal that
+   *  runs when a member leaves. The entry key does not change: a
+   *  password still opens the room, and a member who was offline takes
+   *  the current key when they return. */
   rekeyRoom: (roomId: string) => Promise<{ ok: boolean; reason?: string }>;
   markVerified: (roomId: string, memberId: string, verified: boolean) => void;
-  isVerified: (roomId: string, memberId: string) => boolean;
   refreshMembers: (roomId: string) => Promise<void>;
+  /** Catch up on the room's key. `behind`: a frame arrived under a key
+   *  this session does not hold, so the composer stays closed and the
+   *  room is asked every few seconds until it answers (or the wait
+   *  gives up). Without it: the room's ledger says it re-sealed and
+   *  nobody may be around to hand the key over, so ask once and
+   *  re-seal on our own if the room stays quiet. */
+  requestCurrentKey: (roomId: string, behind?: boolean) => void;
+  /** The porch's create flag has done its job: the landing opened the
+   *  form once. Consumed so a later return to the landing does not
+   *  open it again. */
+  consumePorchCreate: () => void;
 }
 
 /** Zustand's own set and get, named so a slice can take them as

@@ -47,6 +47,10 @@ export function Composer({
   const sendMessage = useApp((s) => s.sendMessage);
   const emitTyping = useApp((s) => s.emitTyping);
   const relayOnline = useApp((s) => s.relayOnline);
+  // Connected is not the whole of it: after a reconnect the room is
+  // joined again a moment later (a token is fetched first), and the
+  // relay drops everything from a socket that is not in the room.
+  const roomOnRelay = useApp((s) => (roomId ? s.relayRooms[roomId] : false));
   const resealing = useApp((s) => (roomId ? s.resealing[roomId] : false));
   const isDesktop = useIsDesktop();
 
@@ -198,7 +202,7 @@ export function Composer({
     el.style.height = `${Math.max(24, h)}px`;
   }, [text]);
 
-  const disabled = !relayOnline || !!resealing;
+  const disabled = !relayOnline || !roomOnRelay || !!resealing;
   const canSend = !disabled && (text.trim().length > 0 || !!attachment);
 
   // The lifetime chooser: a small anchored popover on the desk,
@@ -293,14 +297,33 @@ export function Composer({
       : undefined;
     const sending = text;
     const ttlNow = ttl;
+    const wasViewOnce = viewOnce;
     const reply = replyTarget ? makeReplySnapshot(replyTarget) : undefined;
     setText("");
     setAttachment(null);
     setViewOnce(false);
     setDraft(roomId, ""); // the letter left with its sender
-    onCancelReply?.(); // and with its quote
     inputRef.current?.focus();
-    await sendMessage(sending, file, ttlNow, reply);
+    const result = await sendMessage(sending, file, ttlNow, reply);
+    if (result.ok) {
+      onCancelReply?.(); // and with its quote
+      return;
+    }
+    // The letter did not leave: the room is not on the relay, or the
+    // seal broke. It comes back to the slip, words, file and quote
+    // alike. (The slip used to be cleared first, so a letter that
+    // failed was simply gone.)
+    setText((current) => (current.trim() ? current : sending));
+    if (file) {
+      setAttachment((current) => current ?? file);
+    }
+    setViewOnce(wasViewOnce);
+    if (!getDraft(roomId)?.trim()) setDraft(roomId, sending);
+    toast(
+      result.reason === "seal"
+        ? "The message couldn't be sealed. It's still on the slip."
+        : "The room isn't connected. It's still on the slip.",
+    );
   }
 
   const nearLimit = text.length > MESSAGE_CHAR_LIMIT - 200;

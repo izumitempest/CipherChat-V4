@@ -249,7 +249,9 @@ export async function GET(
       colorIdx: m.colorIdx,
       pubkey: JSON.parse(m.pubkey),
       ecdhPub: m.ecdhPub ?? undefined,
-      joinedAt: m.joinedAt,
+      // A number on the wire, as the client's type says. A Date here
+      // serialized to a string the clients then stored as a number.
+      joinedAt: m.joinedAt.getTime(),
     })),
   });
 }

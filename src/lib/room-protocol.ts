@@ -56,6 +56,8 @@ import {
   verifyCanonical,
 } from "./crypto";
 import { signLeaveProof } from "./leave-proof";
+import { signMemberProof } from "./member-proof";
+import { signEvictProof } from "./evict-proof";
 import { isReactionMark, isReplySnapshot, type ReplySnapshot } from "./types";
 
 export interface RegistryEntry {
@@ -188,6 +190,17 @@ function isSaneFileMeta(file: FileMetaBody): boolean {
  *  and refuses a flood. */
 const MAX_PENDING_BYTES = 16 * 1024 * 1024;
 
+/** A number the server handed out, as opposed to "none": a positive
+ *  integer that fits inside an epoch. */
+function isServerNumber(n: unknown): n is number {
+  return (
+    typeof n === "number" &&
+    Number.isSafeInteger(n) &&
+    n > 0 &&
+    n < ROTATION_VERSION_SPAN
+  );
+}
+
 export class RoomCipher {
   readonly roomId: string;
   readonly selfId: string;
@@ -197,7 +210,14 @@ export class RoomCipher {
   kv = 1;
 
   private readonly sigPriv: JsonWebKey | CryptoKey;
+  /** The entry key (kv 1): what join deliveries are wrapped in. */
   private entryKey: CryptoKey;
+  /** Entry keys this cipher had before a password change, kept for
+   *  the grace window and never sealed with. A member who has not
+   *  re-entered with the new password still wraps their offers in the
+   *  old one, and without these the room's own creator could not open
+   *  them: a password change would split the room at its next rotation. */
+  private readonly retiredEntryKeys: { key: CryptoKey; at: number }[] = [];
   private readonly keys = new Map<number, InstalledKey>();
   private readonly clock: SendClock = createSendClock();
   private readonly replay: ReplayGuard;
@@ -312,14 +332,44 @@ export class RoomCipher {
     return this.entryKey;
   }
 
-  /** Replace the entry key after a password rotation. The new key
-   *  becomes kv 1; old key versions (kv > 1, delivered over ECDH)
-   *  are untouched. Callers must also re-derive the join verifier
-   *  from the new key material and store it on the server. */
+  /** Replace the entry key after a password change. The entry key is
+   *  the envelope every later key is delivered in; it never derives
+   *  them. If the room is still sitting on kv 1 (it has never
+   *  rotated), the new key is also the room key, exactly as the old
+   *  password's key was. A room that HAS rotated keeps its current
+   *  key: those were delivered over ECDH and were never derived from
+   *  the password, and only the envelope changes. (Resetting to kv 1
+   *  here is what used to cut the creator off from a rotated room.)
+   *  Callers must also store the new bundle and join verifier on the
+   *  server, derived from the same new key material.
+   *
+   *  The old key is retired, not dropped: it still opens (for the
+   *  grace window) whatever was wrapped in it, and seals nothing. */
   replaceEntryKey(newKey: CryptoKey): void {
+    if (newKey !== this.entryKey) {
+      this.retiredEntryKeys.push({ key: this.entryKey, at: this.now() });
+      // Two is as far back as offers can still arrive from.
+      while (this.retiredEntryKeys.length > 2) this.retiredEntryKeys.shift();
+    }
     this.entryKey = newKey;
-    this.keys.set(1, { key: newKey, raw: new Uint8Array(0), installedAt: this.now() });
-    this.kv = 1;
+    if (this.kv === 1) {
+      this.keys.set(1, { key: newKey, raw: new Uint8Array(0), installedAt: this.now() });
+    }
+  }
+
+  /** Open something wrapped in an entry key: the current one, then the
+   *  ones this cipher retired inside the grace window. Null when none
+   *  of them opens it. */
+  private async openUnderEntryKey<T>(iv: string, ct: string): Promise<T | null> {
+    const current = await decryptJson<T>(this.entryKey, iv, ct);
+    if (current) return current;
+    const t = this.now();
+    for (const retired of this.retiredEntryKeys) {
+      if (t - retired.at > this.graceMs) continue;
+      const opened = await decryptJson<T>(retired.key, iv, ct);
+      if (opened) return opened;
+    }
+    return null;
   }
 
   private pruneGrace() {
@@ -446,6 +496,21 @@ export class RoomCipher {
    *  memberId alone must never be enough to rotate the room. */
   async signDepartureProof(ts: number = Date.now()) {
     return signLeaveProof(this.sigPriv, this.roomId, this.selfId, ts);
+  }
+
+  /** Proof-of-possession for a member-row update: the registry only
+   *  rewrites a member's ECDH key against a signature from that
+   *  member's own registered key. A session that was written out while
+   *  its tab was away registers again with it (see store/relay-join.ts). */
+  signMemberUpdate(ecdhPub: string, ts: number = Date.now()) {
+    return signMemberProof(this.sigPriv, this.roomId, ecdhPub, ts);
+  }
+
+  /** Proof-of-possession for a silent-eviction request: the server
+   *  writes a member out and bumps the epoch on the strength of it, so
+   *  it is signed by the member who asks, over the member it names. */
+  signEvictionProof(targetId: string, ts: number = Date.now()) {
+    return signEvictProof(this.sigPriv, this.roomId, this.selfId, targetId, ts);
   }
 
   /** A file becomes exactly 1 control-sized meta frame plus a FIXED
@@ -578,12 +643,22 @@ export class RoomCipher {
   async rotateTo(
     serverEpoch = 0,
     rot = true,
-    /** Server-assigned version number. When provided, used directly
-     *  instead of self-assigning (epoch * SPAN + random offset).
-     *  Eliminates collision risk when two members rotate at once. */
+    /** A number the server handed out for this rotation (see
+     *  rotation-version/route.ts). Zero or absent means none did: the
+     *  route answers 0 before it has issued a number, and the client
+     *  passes 0 when it could not reach the route. Both mean "assign
+     *  your own".
+     *
+     *  A number is never a version by itself. A version is an epoch
+     *  and an offset, so the server's number is used as the offset
+     *  (versionAtOffset). Used raw it broke the room twice over: the
+     *  first number is 0, and kv 0 is the wire marker for the entry
+     *  key; the second is 1, which every peer already holds. */
     serverVersion?: number,
   ): Promise<WireFrame[]> {
-    const newKv = serverVersion ?? this.nextVersion(serverEpoch);
+    const newKv = isServerNumber(serverVersion)
+      ? this.versionAtOffset(serverEpoch, serverVersion)
+      : this.nextVersion(serverEpoch);
     const keyRaw = crypto.getRandomValues(new Uint8Array(32));
     const key = await importAesKey(keyRaw);
     this.keys.set(newKv, { key, raw: keyRaw, installedAt: this.now() });
@@ -646,6 +721,21 @@ export class RoomCipher {
     return base + offset;
   }
 
+  /** The version for a rotation the server numbered. The server's
+   *  number is the offset inside the epoch, so two rotations it
+   *  numbered differently are two versions: that is what asking it
+   *  buys over a random draw. The offset still has to clear this
+   *  client's own offset in that epoch (the new version must be
+   *  greater than the one held), so a number that does not fit under
+   *  it takes the next epoch. */
+  private versionAtOffset(serverEpoch: number, offset: number): number {
+    const epoch = Math.max(rotationEpochOf(this.kv), Math.floor(serverEpoch));
+    if (offset > this.kv - epoch * ROTATION_VERSION_SPAN) {
+      return epoch * ROTATION_VERSION_SPAN + offset;
+    }
+    return (epoch + 1) * ROTATION_VERSION_SPAN + offset;
+  }
+
   /** A fresh offset inside a rotation epoch. Injectable, so the
    *  version policy can be tested without luck. */
   private randomOffset(): number {
@@ -703,11 +793,14 @@ export class RoomCipher {
     // Key selection.
     this.pruneGrace();
     let key: CryptoKey | undefined;
+    // Sealed under an entry key (key delivery). Which one is not said
+    // on the wire: the current one, or one this cipher retired.
+    let entrySealed = false;
     if (frame.kv === 0) {
-      // Entry-key-encrypted frame (key-delivery offer): the entry key
-      // is permanent, so these stay readable at any key version. The
+      // Entry-key-encrypted frame (key-delivery offer): these stay
+      // readable at any key version, across a password change too. The
       // secret inside is still wrapped pairwise over ECDH.
-      key = this.entryKey;
+      entrySealed = true;
     } else if (frame.kv === this.kv) {
       key = this.keys.get(frame.kv)?.key;
       if (!key) return { type: "reject", reason: "kv" };
@@ -728,7 +821,12 @@ export class RoomCipher {
       if (!key) return { type: "reject", reason: "kv" };
     }
 
-    const body = await openFrame(key, frame);
+    let body: FrameBody | null;
+    if (entrySealed) {
+      body = await this.openEntrySealed(frame);
+    } else {
+      body = await openFrame(key as CryptoKey, frame);
+    }
     if (!body) return { type: "reject", reason: "decrypt" };
 
     // Signature against the sender's REGISTERED key.
@@ -902,6 +1000,21 @@ export class RoomCipher {
     }
   }
 
+  /** Open a frame sealed under an entry key: try the current one, then
+   *  the retired ones, and bind the result to the frame the way every
+   *  frame is bound (version and sender). */
+  private async openEntrySealed(frame: WireFrame): Promise<FrameBody | null> {
+    const current = await openFrame(this.entryKey, frame);
+    if (current) return current;
+    const t = this.now();
+    for (const retired of this.retiredEntryKeys) {
+      if (t - retired.at > this.graceMs) continue;
+      const opened = await openFrame(retired.key, frame);
+      if (opened) return opened;
+    }
+    return null;
+  }
+
   private async openOffer(offer: OfferBody | undefined, senderId: string): Promise<OpenResult> {
     if (!offer || offer.to !== this.selfId || typeof offer.kv !== "number") {
       return { type: "reject", reason: "offer" };
@@ -909,11 +1022,11 @@ export class RoomCipher {
     // Unwrap the entry-key layer (join deliveries only).
     let inner: { ecdhPubB64?: string; wrapIv?: string; wrapCt?: string } = offer;
     if (offer.outerIv && offer.outerCt) {
-      const opened = await decryptJson<{ ecdhPubB64?: string; wrapIv?: string; wrapCt?: string }>(
-        this.entryKey,
-        offer.outerIv,
-        offer.outerCt,
-      );
+      const opened = await this.openUnderEntryKey<{
+        ecdhPubB64?: string;
+        wrapIv?: string;
+        wrapCt?: string;
+      }>(offer.outerIv, offer.outerCt);
       if (!opened?.ecdhPubB64 || !opened.wrapIv || !opened.wrapCt) {
         return { type: "reject", reason: "offer" };
       }
