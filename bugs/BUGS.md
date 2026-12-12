@@ -607,7 +607,7 @@ reads the header.
 
 ### B49. the stack CI tests could not start
 
-Two images were broken, in ways only a build shows:
+Three things were broken, in ways only a build or a run shows:
 
 - `deploy/Dockerfile.relay` copied `rate-limit.ts` and
   `relay-binding.ts` into the relay image and not `socket-token.ts`,
@@ -615,13 +615,21 @@ Two images were broken, in ways only a build shows:
 - `deploy/Caddyfile` uses `rate_limit`, which comes from
   `caddy-ratelimit`, and `docker-compose.yml` pulled the stock
   `caddy:2`, which does not have it. The edge refused its config.
+- `.github/workflows/ci.yml` started the stack with
+  `CADDY_SITE=localhost`. Its own comment, and its wait step, say
+  `http://localhost`. A bare host is a site address to Caddy: it took
+  a certificate from its own authority and answered port 80 with a
+  redirect to HTTPS, so the wait step polled `http://` for three
+  minutes against a 308. The first two hid this one; it showed on the
+  first run where the stack actually started.
 
 So the E2E job died at "Wait for the stack to answer" on main, from
 20 November until this round, and B46 and B47 had no witness.
 
 fix: copy the file; build an edge image with the module
-(`deploy/Dockerfile.caddy`), which the release now publishes; the relay
-service has a test that starts the real process.
+(`deploy/Dockerfile.caddy`), which the release now publishes; write
+`http://localhost` in the workflow; the relay service has a test that
+starts the real process.
 
 ### B50. the relay seated anyone who named a room
 

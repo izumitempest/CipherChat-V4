@@ -1797,9 +1797,10 @@ voice note impossible. The browser had been saying the first two in
 its console the whole time.
 
 **B49, why nobody knew.** The relay image was missing a file it
-imports and the edge image was missing the module its Caddyfile uses.
-The E2E job on main stopped at "Wait for the stack to answer" from
-20 November on, so no test ever reached a page.
+imports, the edge image was missing the module its Caddyfile uses, and
+the workflow started the stack on HTTPS while polling HTTP. The E2E
+job on main stopped at "Wait for the stack to answer" from 20 November
+on, so no test ever reached a page.
 
 **B50–B52, the relay.** The socket token is mandatory at `room:join`;
 the relay keeps member ids and nothing else; two version 2 handlers
@@ -1839,3 +1840,13 @@ The docs moved with the code: `SECURITY.md` gained the round and its
 residuals, `COMPONENTS.md` the proxy, `README.md` the password rule,
 `deploy/` its new variables, and `deploy/backups/` is ignored so a
 database snapshot can never be committed by accident.
+
+**How it was checked in the end.** Pushed to a branch on 2026-12-12.
+CI's third run (48975647429) is green: lint, types, 433 unit tests,
+the dependency audit and the production build in one job; in the
+other, the stack built on a clean runner and all thirteen E2E tests
+passed with no retry. The first run was red on a new advisory in `ws`,
+patched by moving the socket stack (AUDIT.md, Round 37). The second
+had every container healthy and failed on one word in the workflow
+(B49). `bugs/FIXES.md` section 24 has all three. One finding from the
+push is open: the relay's lockfile has no audit gate (B73).

@@ -77,6 +77,9 @@ What an operator notices:
   `METRICS_TOKEN` and it answers only to that bearer token. Unset, the
   route does not exist.
 - **A silent eviction is signed by the member asking for it** (B64).
+- **The WebSocket library is patched** (AUDIT.md, Round 37). A
+  high-severity advisory against `ws` was published; the socket stack
+  moved to releases that require the fix, in the app and in the relay.
 - **Every service has a memory limit and `no-new-privileges`** (B70).
   The web and relay images run as their own accounts. The edge keeps a
   single capability, the one for ports 80 and 443.
@@ -225,12 +228,19 @@ See `deploy/MIGRATIONS.md` for backup and migration procedures.
 
 ## What "rc4" means
 
-The code is feature-complete, and the gates were run on the tree this
-release is cut from: lint, types, the unit suites, the production
-build, and the E2E suite against the stack as it ships. What has not
-been run is CI itself on GitHub: nothing was pushed while this was
-written. What remains before v1.0.0 is operational rather than code: a
+The code is feature-complete, and CI is green on GitHub for the code
+these notes describe (commit `b08cf9a`, run 48975647429). One job runs
+lint, types, the unit suites, the dependency audit and the production
+build. The other builds the stack as it ships on a clean runner and
+drives it with a browser through all thirteen E2E tests, with no
+retries. What remains before v1.0.0 is operational rather than code: a
 domain, a Docker host, and a first deployment.
+
+It took three runs to get there, and the first two are worth knowing
+about. One was red at the dependency audit, on a new advisory (patched
+above). The other had every container healthy and still failed, because
+the workflow started the stack on HTTPS and polled HTTP. Neither was
+anything a local suite could have caught.
 
 The honest edge of this release is how it was found. Every release
 before it passed the suites the project had, and could not make a room.

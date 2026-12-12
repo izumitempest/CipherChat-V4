@@ -820,29 +820,42 @@ The check. The E2E reads the header off the served page. What a voice
 note then does with a microphone is not tested anywhere: the suite has
 no audio.
 
-### The images could not start (B49)
+### The stack could not start, and CI could not see it (B49)
 
-The bug. Two of them. `deploy/Dockerfile.relay` did not copy
-`socket-token.ts`, which `index.ts` imports, so the relay could not
-load. The Caddyfile uses `rate_limit`, which the stock `caddy:2` image
-does not carry, so the edge refused its configuration. This is why the
-E2E job on main stopped at "Wait for the stack to answer", and why B46
-and B47 had no witness for as long as they did.
+The bug. Three of them, and only a build or a run shows any of them.
+`deploy/Dockerfile.relay` did not copy `socket-token.ts`, which
+`index.ts` imports, so the relay could not load. The Caddyfile uses
+`rate_limit`, which the stock `caddy:2` image does not carry, so the
+edge refused its configuration. And `.github/workflows/ci.yml` started
+the stack with `CADDY_SITE=localhost`, while its own comment and its
+wait step say `http://localhost`. A bare host is a site address to
+Caddy: it took a certificate from its own authority and answered port
+80 with a redirect to HTTPS, and the wait step polled `http://` for
+three minutes against a 308. The first two hid the third; it showed on
+the first run where the stack actually started. This is why the E2E
+job on main stopped at "Wait for the stack to answer", and why B46 and
+B47 had no witness for as long as they did.
 
 The fix. The file is copied. The edge is built (`deploy/Dockerfile.caddy`)
 with `github.com/mholt/caddy-ratelimit@v0.1.0`, and that Dockerfile
 fails if the Caddyfile does not parse with the module in the binary.
-The release publishes that image beside the other three.
+The release publishes that image beside the other three. The workflow
+writes `http://localhost`, and the wait step prints its last answers
+when it gives up.
 
-The check. The stack comes up and stays up through four full E2E runs.
-`src/lib/__tests__/relay-service.test.ts` starts the real relay with
-Bun and runs twenty cases against it. The edge was also started on
-fresh volumes with HTTPS through Caddy's own authority: it issued and
-stored a certificate and answered 200.
+The check. Locally, before the push: the stack came up and stayed up
+through four full E2E runs. `src/lib/__tests__/relay-service.test.ts`
+starts the real relay with Bun and runs twenty cases against it. The
+edge was started on fresh volumes with HTTPS through Caddy's own
+authority: it issued and stored a certificate and answered 200.
 
-Still rough. CI has not run since: nothing was pushed. Let's Encrypt
-itself was not exercised (it needs a public name); the internal
-authority writes to the same place.
+Then on GitHub, on the branch this round was pushed to (section 24):
+the stack built on a clean runner, every container was healthy, and
+once the site address was right it answered on the first poll (site
+200, room 404).
+
+Still rough. Let's Encrypt itself was not exercised (it needs a public
+name); the internal authority writes to the same place.
 
 ## 18. The relay asks for a token and keeps only ids (B50, B51, B52)
 
@@ -1167,3 +1180,53 @@ a new mount namespace both refused to root.
 
 Still rough. The onion override was parsed, not run: there is no Tor
 here.
+
+## 24. The push, and what CI said (B49, B73)
+
+The round was committed to a branch and pushed on 2026-12-12. CI ran
+three times, and each run said something worth keeping.
+
+### Run 48973748795: red at the dependency audit
+
+A new high advisory in `ws`, GHSA-37g9-w4hg-h9qr, memory exhaustion
+through unbounded automatic pong responses, vulnerable below 8.23.0.
+Both lockfiles pinned 8.21.3.
+
+The fix. Not an exception: the relay takes WebSocket connections from
+whoever sends them. The dependency moved, inside the ranges already
+declared. `socket.io` and `socket.io-client` to 4.8.4, with the floors
+in both `package.json` files raised to `^4.8.4`; `engine.io` 6.6.13
+and `engine.io-client` 6.6.9, the first releases that ask for
+`ws ^8.23.0`; `ws` 8.23.2 in both lockfiles. Nothing else moved.
+
+The check. The gate exits 0 with the same two masked exceptions and
+400 runtime modules. Both lockfiles install `--frozen-lockfile`. Lint,
+types and all 433 unit tests pass, the live relay suite among them, on
+the new `socket.io`. AUDIT.md has it as Round 37.
+
+Still rough. A nested `ws@8.21.3` stays under `socket.io-adapter` in
+the relay's tree, unused without a broker adapter. And the gate reads
+the root lockfile only: the relay's has none, which is how the
+vulnerable half could have gone unnoticed (B73, open).
+
+### Run 48974558467: verify green, E2E red at the wait step
+
+Every container on the runner was healthy: the relay listening with its
+token armed, the web app ready, the migration handing the database
+over, the edge serving. The edge's own log said what was wrong:
+"enabling automatic HTTP->HTTPS redirects". The workflow had started
+the stack on HTTPS and was polling HTTP. One word in `ci.yml` (B49).
+
+### Run 48975647429: green
+
+Both jobs. The stack built on a clean runner from the final code, the
+edge with its one capability and the patched socket stack included. It
+answered on the first poll (site 200, room 404), and all thirteen E2E
+tests passed with no retry, in 6.3 minutes.
+
+That is the result section 17 could not give: a full E2E pass on the
+final stack as a whole. The clean run of 2026-12-06 was before the
+edge's capabilities were narrowed, and the run after that lost its log.
+
+Still rough. The relay's tree is still unaudited (B73), and the onion
+deployment has still never been run.
