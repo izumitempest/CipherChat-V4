@@ -111,10 +111,17 @@ jobs:
       # CADDY_SITE=http://localhost → plain HTTP on :80 (no auto-HTTPS
       # redirect): the E2E target. The token is random per run, and the
       # relay's internal presence/terminate port is never exposed.
+      #
+      # The scheme is load-bearing. A bare `localhost` is a site address
+      # to Caddy: it obtains a certificate from its own authority and
+      # answers :80 with a redirect to HTTPS, so the wait step below
+      # polls http:// for three minutes against a 308 and never sees a
+      # 200. That is what "Wait for the stack to answer" died of on
+      # every run before 2026-12-12, under two other faults.
       - name: Build and start the compose stack
         run: |
           cd deploy
-          printf 'RELAY_INTERNAL_TOKEN=%s\nCADDY_SITE=localhost\n' "$(openssl rand -hex 24)" > .env
+          printf 'RELAY_INTERNAL_TOKEN=%s\nCADDY_SITE=http://localhost\n' "$(openssl rand -hex 24)" > .env
           docker compose up -d --build
 
       - name: Wait for the stack to answer
@@ -140,6 +147,7 @@ jobs:
             sleep 2.5
           done
           echo "--- stack logs on timeout ---"
+          echo "last answers: site=$site room=$room (a 308 here means the edge is redirecting to HTTPS: check CADDY_SITE carries http://)"
           docker compose -f deploy/docker-compose.yml logs
           exit 1
 
