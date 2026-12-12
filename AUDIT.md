@@ -150,6 +150,42 @@ has a small tolerant reader for it.
 - The `package-lock.json` ignore in `.gitignore` stays: npm's file is
   not the project's lockfile and must not be committed.
 
+## Round 37, the ws advisory, 2026-12-12
+
+The blocking gate went red on a new high advisory: `ws`
+GHSA-37g9-w4hg-h9qr, memory exhaustion through unbounded automatic
+pong responses. The vulnerable range is `>=8.0.0 <8.23.0`, and both
+lockfiles pinned 8.21.3: under `engine.io` in the relay, under
+`engine.io-client` in the app.
+
+This one is not a candidate for an exception. The relay takes
+WebSocket connections from whoever sends them, and the advisory is
+about the server's own pong path. So the dependency moved.
+
+- `socket.io` 4.8.3 → 4.8.4 and `socket.io-client` 4.8.3 → 4.8.4. The
+  floors in both `package.json` files rose with them (`^4.8.4`), so a
+  fresh resolve cannot fall back below the fix.
+- `engine.io` 6.6.10 → 6.6.13 and `engine.io-client` 6.6.6 → 6.6.9,
+  the first releases that ask for `ws ^8.23.0`.
+- `ws` 8.21.3 → 8.23.2 in `bun.lock` and in
+  `mini-services/relay-service/bun.lock`. Nothing else moved.
+- Verified: the gate exits 0 with the same two masked exceptions and
+  400 runtime modules; both lockfiles still install
+  `--frozen-lockfile`; the live relay suite (twenty cases, the real
+  service on the new `socket.io`) passes.
+
+What this does not cover, said plainly:
+
+- The relay's tree keeps a second, nested `ws@8.21.3` under
+  `socket.io-adapter` (2.5.8 wants `~8.21.0`). That copy is the
+  adapter's client for a message broker, and this deployment runs one
+  relay with the in-memory adapter: `index.ts` never configures one.
+  Forcing it up would mean an `overrides` entry for a code path that
+  is never run, so it was left and written down.
+- The blocking gate reads the root `bun.lock` only. The relay's
+  lockfile has no gate of its own, which is how the relay could have
+  been the vulnerable half unnoticed. Tracked as bugs/BUGS.md B73.
+
 ## Keeping this file true
 
 - Chains were verified with `npm ls <module>`, not assumed from the

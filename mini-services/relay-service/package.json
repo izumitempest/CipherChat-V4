@@ -6,6 +6,6 @@
     "dev": "bun --hot --env-file=../../.env --env-file=../../.env.local index.ts"
   },
   "dependencies": {
-    "socket.io": "^4.8.1"
+    "socket.io": "^4.8.4"
   }
 }

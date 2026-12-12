@@ -555,8 +555,9 @@ is why the first four are here. Every one of them was invisible to the
 checks the repo had: the unit suites never open a page, and the E2E job
 never reached one (B50).
 
-Every entry below was fixed in the same round. `bugs/FIXES.md` section
-17 says how, and what the check for each one was.
+Every entry below was fixed in the same round, except B73, which is
+open. `bugs/FIXES.md` section 17 says how, and what the check for each
+one was.
 
 ### B46. a production build could not make or enter a room
 
@@ -841,6 +842,21 @@ nothing.
 
 fix: one tab stop, the chosen one; the arrows move the choice and the
 focus together.
+
+### B73. the relay's lockfile has no audit gate (open)
+
+`scripts/audit-gate.mjs` audits the root `bun.lock`. The relay is its
+own package, with its own `bun.lock`, and nothing audits that one.
+The `ws` advisory of 2026-12-12 (GHSA-37g9-w4hg-h9qr) was in both
+trees; the gate could only ever have seen the app's half, and the
+relay is the half that takes connections from the internet. It was
+caught by the root tree and fixed in both (AUDIT.md, Round 37). The
+relay's tree also keeps a nested `ws@8.21.3` under
+`socket.io-adapter`, which is unused here and unaudited anywhere.
+
+fix (not done): run the gate over `mini-services/relay-service/bun.lock`
+too, treating every dependency there as runtime, since all of it ships
+in the relay image.
 
 ---
 
